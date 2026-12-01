@@ -205,9 +205,49 @@ mod platform {
         }
     }
 
+    /// Whether a process in `group` is still running. Zombies do not count:
+    /// an init that never reaps orphans can leave them in the group forever.
     fn group_alive(group: libc::pid_t) -> bool {
-        // SAFETY: signal 0 only checks that the group has a process.
-        unsafe { libc::kill(-group, 0) == 0 }
+        // SAFETY: signal 0 only checks that the group has a process. macOS
+        // reports a group holding only zombies as not permitted.
+        unsafe { libc::kill(-group, 0) == 0 && has_live_member(group) }
+    }
+
+    /// Linux's `kill` also finds zombies, so the group's members are read
+    /// from `/proc` to find one still running.
+    #[cfg(target_os = "linux")]
+    fn has_live_member(group: libc::pid_t) -> bool {
+        let Ok(processes) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        processes.flatten().any(|process| {
+            process
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                && std::fs::read_to_string(process.path().join("stat"))
+                    .is_ok_and(|stat| running_in_group(&stat, group))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn has_live_member(_group: libc::pid_t) -> bool {
+        true
+    }
+
+    /// Whether a `/proc/<pid>/stat` line is a running process in `group`.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn running_in_group(stat: &str, group: libc::pid_t) -> bool {
+        // The command name can contain spaces and parentheses, so fields are
+        // counted from the last `)`: state, parent, then process group.
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = fields.split_whitespace();
+        let state = fields.next();
+        let process_group = fields.nth(1).and_then(|field| field.parse().ok());
+        process_group == Some(group) && !matches!(state, Some("Z" | "X" | "x") | None)
     }
 
     /// Reports, without reaping, whether the agent's launcher has stopped.
@@ -296,16 +336,23 @@ mod platform {
     use std::io::{self, Write};
     use std::mem::{size_of, zeroed};
     use std::ptr;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Console::{
         CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
         STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
     pub(crate) struct Session {
@@ -319,13 +366,17 @@ mod platform {
         pub(crate) fn start(program: &Path, args: &[String], use_terminal: bool) -> Result<Self> {
             let job = Job::new().context("Could not create a job for the agent")?;
             let console = use_terminal.then(Console::save);
+            // Started suspended, so the launcher is in the job before it can
+            // start anything, and everything it starts joins the job too.
             let child = Command::new(program)
                 .args(args)
+                .creation_flags(CREATE_SUSPENDED)
                 .kill_on_drop(true)
                 .spawn()
                 .with_context(|| format!("Could not start {}", program.display()))?;
             job.assign(&child)
                 .context("Could not add the agent to its job")?;
+            resume(&child).context("Could not start the agent")?;
             Ok(Self {
                 child,
                 job,
@@ -365,6 +416,45 @@ mod platform {
             self.job.terminate();
             self.restore_terminal(None);
         }
+    }
+
+    /// Resumes the threads of a process started suspended.
+    fn resume(child: &Child) -> io::Result<()> {
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("the agent already exited"))?;
+        // SAFETY: the snapshot handle is checked, used only here, and closed.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut resumed = 0;
+        // SAFETY: `entry` is sized as the API requires, and each thread
+        // handle is checked and closed after use.
+        unsafe {
+            let mut entry = zeroed::<THREADENTRY32>();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        if ResumeThread(thread) != u32::MAX {
+                            resumed += 1;
+                        }
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+        if resumed == 0 {
+            return Err(io::Error::other(
+                "its suspended thread could not be resumed",
+            ));
+        }
+        Ok(())
     }
 
     struct Job(HANDLE);
@@ -475,5 +565,24 @@ mod platform {
         let mut mode = 0;
         // SAFETY: `GetConsoleMode` only writes to `mode`.
         (unsafe { GetConsoleMode(GetStdHandle(handle), &mut mode) } != 0).then_some(mode)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::platform::running_in_group;
+
+    #[test]
+    fn only_running_processes_in_the_group_count_as_members() {
+        let stat = |state: &str, group: &str| {
+            format!("4242 (node (codex) 1) {state} 4241 {group} 4241 34816 4241 4194560")
+        };
+        assert!(running_in_group(&stat("S", "4241"), 4241));
+        assert!(running_in_group(&stat("R", "4241"), 4241));
+        assert!(running_in_group(&stat("T", "4241"), 4241));
+        assert!(!running_in_group(&stat("Z", "4241"), 4241));
+        assert!(!running_in_group(&stat("X", "4241"), 4241));
+        assert!(!running_in_group(&stat("S", "4240"), 4241));
+        assert!(!running_in_group("garbage", 4241));
     }
 }

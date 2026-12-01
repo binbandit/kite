@@ -663,6 +663,96 @@ exit 0"#,
             assert_eq!(fakes.read("agent-done"), "done\n");
         }
 
+        /// Puts a zombie in `group`, as an init that never reaps orphans
+        /// would: a child of this test joins the group, exits, and stays
+        /// unreaped until `reap`.
+        fn zombie_in(group: i32) -> i32 {
+            // SAFETY: the forked child makes only async-signal-safe calls.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe {
+                    libc::setpgid(0, group);
+                    libc::_exit(0);
+                }
+            }
+            // SAFETY: waits, without reaping, for the child forked above.
+            unsafe {
+                let mut info = std::mem::zeroed::<libc::siginfo_t>();
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                );
+            }
+            pid
+        }
+
+        fn reap(pid: i32) {
+            // SAFETY: reaps the zombie `zombie_in` left.
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        }
+
+        async fn group_of(fakes: &Fakes) -> i32 {
+            until_file(fakes.path("launcher.pid")).await;
+            time::sleep(Duration::from_millis(50)).await;
+            fakes.pids("launcher.pid")[0]
+        }
+
+        #[tokio::test]
+        async fn an_unreaped_zombie_does_not_keep_babysitting_open() {
+            let fakes = Fakes::new();
+            let watch = fakes.gh(0, "OPEN");
+            let launcher = fakes.script(
+                "launcher",
+                r#"echo $$ > "$1.pid"
+while [ ! -e "$1.go" ]; do sleep 0.05; done"#,
+            );
+            let args = [fakes.path("launcher").display().to_string()];
+            let release = async {
+                let zombie = zombie_in(group_of(&fakes).await);
+                fs::write(fakes.path("launcher.go"), "").unwrap();
+                zombie
+            };
+
+            let supervised = time::timeout(
+                Duration::from_secs(5),
+                supervise(&launcher, &args, URL, &watch, std::future::pending()),
+            );
+            let (ending, zombie) = tokio::join!(supervised, release);
+            reap(zombie);
+
+            let ending = ending.expect("babysitting waited on a zombie").unwrap();
+            assert!(matches!(ending, Ending::AgentExited(status) if status.success()));
+        }
+
+        #[tokio::test]
+        async fn an_unreaped_zombie_does_not_hold_up_shutdown() {
+            let fakes = Fakes::new();
+            let watch = fakes.gh(0, "OPEN");
+            let launcher = fakes.script(
+                "launcher",
+                r#"echo $$ > "$1.pid"
+while :; do sleep 0.05; done"#,
+            );
+            let args = [fakes.path("launcher").display().to_string()];
+            let zombie = std::cell::Cell::new(0);
+            let stop = async {
+                zombie.set(zombie_in(group_of(&fakes).await));
+            };
+
+            let ending = time::timeout(
+                Duration::from_secs(5),
+                supervise(&launcher, &args, URL, &watch, stop),
+            )
+            .await;
+            reap(zombie.get());
+
+            let ending = ending.expect("shutdown waited on a zombie").unwrap();
+            assert_eq!(ending, Ending::Interrupted);
+            assert!(!running(fakes.pids("launcher.pid")[0]));
+        }
+
         #[tokio::test]
         async fn an_agent_failure_is_reported_with_its_status() {
             let fakes = Fakes::new();
