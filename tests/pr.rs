@@ -919,6 +919,151 @@ fn ship_babysit_launches_the_agent_with_the_pull_request() {
     );
 }
 
+fn write_executable(dir: &std::path::Path, name: &str, script: &str) {
+    write_file(dir, name, script);
+    std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn ship_babysit_fails_with_the_pull_request_when_the_agent_fails() {
+    let repo = PrRepo::new();
+    write_executable(&repo.cli.path, "claude", "#!/bin/sh\nexit 42\n");
+    let output = repo
+        .ship_command("[]")
+        .args(["--babysit", "--claude"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("claude failed"), "{stderr}");
+    assert!(stderr.contains("42"), "{stderr}");
+    assert!(
+        stderr.contains("https://example.invalid/pull/1"),
+        "{stderr}"
+    );
+}
+
+/// In a real terminal, the agent runs as the foreground job. An agent that
+/// ignores SIGTERM is killed with everything it started, and Kite turns off
+/// the screen modes it left on.
+#[test]
+fn ship_babysit_interrupted_in_a_terminal_closes_the_agent_and_restores_the_screen() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let repo = PrRepo::new();
+    let state = TempDir::new("kite-babysit-agent");
+    write_executable(
+        &repo.cli.path,
+        "claude",
+        r#"#!/bin/sh
+trap '' TERM
+printf '\033[?1049h\033[?2004h'
+sh -c 'echo $$ > "$AGENT_STATE/child"; while :; do sleep 1; done' &
+echo "$(ps -o pgid= -p $$) $(ps -o tpgid= -p $$)" > "$AGENT_STATE/job.tmp"
+mv "$AGENT_STATE/job.tmp" "$AGENT_STATE/job"
+while :; do sleep 1; done
+"#,
+    );
+
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: `openpty` writes two new descriptors, which are owned below.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: both descriptors were just opened and nothing else owns them.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+
+    let mut command = repo.ship_command("[]");
+    command
+        .args(["--babysit", "--claude"])
+        .env("AGENT_STATE", &state.path)
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // SAFETY: runs in the child before exec, making the pseudo-terminal its
+    // controlling terminal with Kite as the foreground job.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut kt = command.spawn().unwrap();
+    drop(command);
+    let mut screen = std::fs::File::from(master);
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut buffer = [0; 4096];
+        while let Ok(read @ 1..) = screen.read(&mut buffer) {
+            output.extend_from_slice(&buffer[..read]);
+        }
+        output
+    });
+
+    let job = state.path.join("job");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !job.exists() {
+        if let Some(status) = kt.try_wait().unwrap() {
+            panic!("kt exited before the agent started: {status}");
+        }
+        assert!(Instant::now() < deadline, "the agent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let interrupted = Instant::now();
+    // SAFETY: signals the `kt` process this test started and has not reaped.
+    unsafe { libc::kill(kt.id() as libc::pid_t, libc::SIGTERM) };
+    let status = loop {
+        if let Some(status) = kt.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            interrupted.elapsed() < Duration::from_secs(20),
+            "kt did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(interrupted.elapsed() >= Duration::from_secs(5));
+    let output = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("Interrupted. Closed claude."), "{output}");
+    let entered = output.find("\x1b[?1049h").expect("agent screen");
+    let restored = output.find("\x1b[?1049l").expect("screen restored");
+    assert!(restored > entered, "{output:?}");
+    assert!(output[entered..].contains("\x1b[?2004l"), "{output:?}");
+
+    let job = std::fs::read_to_string(&job).unwrap();
+    let job: Vec<u32> = job
+        .split_whitespace()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    assert_ne!(job[0], kt.id(), "the agent shared Kite's process group");
+    assert_eq!(job[0], job[1], "the agent was not the foreground job");
+    let child = std::fs::read_to_string(state.path.join("child")).unwrap();
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", child.trim()])
+        .output()
+        .unwrap();
+    let child_state = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        child_state.trim().is_empty() || child_state.trim().starts_with('Z'),
+        "the agent's child is still running: {child_state}"
+    );
+}
+
 #[test]
 fn ship_to_parent_publishes_only_to_fork_and_can_skip_commit_hooks() {
     let repo = PrRepo::new();

@@ -42,6 +42,7 @@ The daily and manually dispatched release checks publish a new release only when
 | `src/pr.rs` | PR lookup, drafting, preview, and creation or refresh |
 | `src/pr/guidance.rs` | Find PR templates and dedicated writing skills |
 | `src/babysit.rs` | Launch the `kt ship --babysit` agent and close it when the PR is merged or closed |
+| `src/babysit/session.rs` | Run that agent as its own terminal job, and stop everything it started |
 | `src/ui.rs` | Terminal prompts, progress, and shared messages |
 | `tests/` | Tests that run the actual CLI against disposable repositories |
 | `.github/scripts/` | Release metadata preparation and its tests |

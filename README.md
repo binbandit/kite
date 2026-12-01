@@ -296,10 +296,10 @@ npx skills add binbandit/bin-stack --skill babysit-pr
 ```
 
 - Choose the agent with one flag: `--claude` (Claude Code) or `--codex` (Codex). Without one, Kite uses the agent named in `KITE_AGENT`, such as `KITE_AGENT=codex`; with neither, it stops and asks for a flag.
-- The agent's program must be on your `PATH`. Kite checks for it, and for a valid choice, before saving or publishing anything.
-- You work with the agent as usual. Kite checks the PR with `gh` every 30 seconds and closes the agent once the PR is merged, or closed without merging. Quitting the agent yourself ends babysitting too.
-- Kite asks the agent to exit and kills it if it is still running five seconds later, then restores the terminal's settings. Interrupting or terminating Kite closes the agent the same way.
-- Kite releases its worktree lock before the agent starts, so the agent can run Kite commands in the same worktree. A failed PR check is retried at the next one rather than closing the agent.
+- The agent's program must be on your `PATH` and executable (on Windows, an `.exe` or an npm `.cmd` shim). Kite checks for it, and for a valid choice, before saving or publishing anything.
+- You work with the agent as usual. Kite checks the PR with `gh` every 30 seconds and closes the agent once the PR is merged, or closed without merging. Quitting the agent yourself ends babysitting too; if it exits with an error, so does Kite, naming the PR.
+- The agent runs as its own job in the terminal, so Ctrl-Z and `fg` suspend and resume it with Kite. Kite asks it, and everything it started, to exit, and kills them if any are still running five seconds later. It then restores the terminal's settings and, after a kill, turns off screen modes the agent left on. Interrupting or terminating Kite closes the agent the same way.
+- Kite releases its worktree lock before the agent starts, so the agent can run Kite commands in the same worktree. A failed PR check, or one taking over 20 seconds, is stopped and retried at the next one rather than closing the agent.
 
 ### `kt undo`
 
