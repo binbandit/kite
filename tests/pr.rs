@@ -56,6 +56,7 @@ case "$1 $2" in
     esac
     exit 0 ;;
   'pr edit') exit 0 ;;
+  'pr view') printf '{"state":"OPEN"}\n'; exit 0 ;;
   'pr create')
     if [ "$GH_CREATE_FAILURE" = 'true' ]; then exit 1; fi
     echo 'https://example.invalid/pull/1'; exit 0 ;;
@@ -109,7 +110,8 @@ exit 1
             .env("FETCH_REPO", repository("owner/repo", None))
             .env("PUSH_REPO", repository("owner/repo", None))
             .env("KITE_OPENAI_URL", "http://127.0.0.1:1")
-            .env("KITE_OPENAI_TIMEOUT_SECS", "1");
+            .env("KITE_OPENAI_TIMEOUT_SECS", "1")
+            .env_remove("KITE_AGENT");
         for key in [
             "KITE_OPENAI_API_KEY",
             "OPENAI_API_KEY",
@@ -861,6 +863,60 @@ fn ship_refuses_detached_head_or_missing_origin_before_saving() {
         assert_eq!(git(&repo.repo.path, &["status", "--porcelain"]), status);
         assert!(!repo.cli.path.join("calls").exists());
     }
+}
+
+#[test]
+fn ship_babysit_without_an_agent_stops_before_saving() {
+    let repo = PrRepo::new();
+    edit_for_ship(&repo);
+    let before = git(&repo.repo.path, &["rev-parse", "HEAD"]);
+    let status = git(&repo.repo.path, &["status", "--porcelain"]);
+    let output = repo.ship_command("[]").arg("--babysit").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--claude, --codex"), "{stderr}");
+    assert_eq!(git(&repo.repo.path, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(&repo.repo.path, &["status", "--porcelain"]), status);
+    assert!(!repo.cli.path.join("calls").exists());
+}
+
+#[test]
+fn ship_babysit_launches_the_agent_with_the_pull_request() {
+    let repo = PrRepo::new();
+    write_file(
+        &repo.cli.path,
+        "codex",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AGENT_ARGS\"\n",
+    );
+    std::fs::set_permissions(
+        repo.cli.path.join("codex"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let args = repo.cli.path.join("agent-args");
+    let output = repo
+        .ship_command("[]")
+        .arg("--babysit")
+        .env("KITE_AGENT", "codex")
+        .env("AGENT_ARGS", &args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let prompt = std::fs::read_to_string(&args).unwrap();
+    assert!(prompt.contains("`babysit-pr` skill"), "{prompt}");
+    assert!(
+        prompt.contains("https://example.invalid/pull/1"),
+        "{prompt}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("codex exited; stopped babysitting"),
+        "{stdout}"
+    );
 }
 
 #[test]

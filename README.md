@@ -8,7 +8,7 @@ Kite turns quicksaves into reviewable history and pull requests:
 - `kt land` rewrites contiguous Kite saves into reviewable commits.
 - `kt publish` pushes the rewritten branch when you are ready.
 - `kt pr` opens a GitHub pull request for the landed branch with `gh`.
-- `kt ship` quicksaves, lands, publishes, and opens or refreshes the PR in one command, automatically accepting the land and PR previews.
+- `kt ship` quicksaves, lands, publishes, and opens or refreshes the PR in one command, automatically accepting the land and PR previews. Add `--babysit` to hand the PR to an agent until it merges.
 
 `kt go` is optional. It creates and checks out a fresh branch for a new piece of work, or switches to the named branch when it already exists. If you are already on the branch you want, keep using `kt`, `kt land`, and `kt publish` there.
 
@@ -278,6 +278,7 @@ kt ship
 kt ship --draft
 kt ship --base release/1.2 --tag PROJ-123
 kt ship --granularity fine
+kt ship --babysit --claude
 ```
 
 - Requires an existing commit, a branch other than the PR base, `origin`, and authenticated `gh`. Destination and lookup failures stop before saving. Fork targeting works exactly as it does for `kt pr`.
@@ -285,6 +286,20 @@ kt ship --granularity fine
 - Runs commit hooks during landing and pre-push hooks during publication. `--no-verify` skips only the landing commit hooks, and `--granularity` chooses how finely the saves land, as for `kt land`. Remote commits that are not Kite saves still require confirmation before replacement.
 - Stops at the first error. An AI planning failure leaves the quicksave intact; run `kt land` without `--yes` to enter a message manually. A push or PR failure leaves completed local commits intact, and a PR failure may leave the branch published. Fix the cause and rerun `kt ship` or the remaining command.
 - Works when there is nothing new to save or land, so it can publish already-landed commits or refresh an existing PR. It never merges the PR. `kt undo` can undo the land, but does not delete the PR.
+
+#### Babysitting the PR
+
+`--babysit` opens an agent in the current terminal once the PR is open or refreshed, and asks it to babysit that PR with the [`babysit-pr`](https://github.com/binbandit/bin-stack/blob/main/skills/babysit-pr/SKILL.md) skill from bin-stack. Install the skill for your agent first:
+
+```bash
+npx skills add binbandit/bin-stack --skill babysit-pr
+```
+
+- Choose the agent with one flag: `--claude` (Claude Code) or `--codex` (Codex). Without one, Kite uses the agent named in `KITE_AGENT`, such as `KITE_AGENT=codex`; with neither, it stops and asks for a flag.
+- The agent's program must be on your `PATH`. Kite checks for it, and for a valid choice, before saving or publishing anything.
+- You work with the agent as usual. Kite checks the PR with `gh` every 30 seconds and closes the agent once the PR is merged, or closed without merging. Quitting the agent yourself ends babysitting too.
+- Kite asks the agent to exit and kills it if it is still running five seconds later, then restores the terminal's settings. Interrupting or terminating Kite closes the agent the same way.
+- Kite releases its worktree lock before the agent starts, so the agent can run Kite commands in the same worktree. A failed PR check is retried at the next one rather than closing the agent.
 
 ### `kt undo`
 
@@ -348,6 +363,8 @@ Both `kt land` and `kt pr` use one AI, reached through the OpenAI Responses API,
 - Default timeout: 120 seconds, per request
 - Default concurrency: 4. A throttled or failed request waits before its retry: as long as the provider asks, up to a minute, otherwise one and then two seconds
 - Kite normalizes base URLs that end in `/responses`, `/chat/completions`, or omit `/v1`
+
+`kt ship --babysit` reads `KITE_AGENT` (`claude` or `codex`) when no agent flag is given.
 
 ```bash
 export OPENAI_API_KEY="sk-..."
