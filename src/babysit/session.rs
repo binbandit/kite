@@ -237,17 +237,30 @@ mod platform {
     }
 
     /// Whether a `/proc/<pid>/stat` line is a running process in `group`.
+    /// A process whose main thread exited shows as a zombie while its other
+    /// threads still run, so a zombie with more than one thread still counts.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn running_in_group(stat: &str, group: libc::pid_t) -> bool {
         // The command name can contain spaces and parentheses, so fields are
-        // counted from the last `)`: state, parent, then process group.
+        // counted from the last `)`: state is the first, process group the
+        // third, and thread count the eighteenth.
         let Some((_, fields)) = stat.rsplit_once(')') else {
             return false;
         };
-        let mut fields = fields.split_whitespace();
-        let state = fields.next();
-        let process_group = fields.nth(1).and_then(|field| field.parse().ok());
-        process_group == Some(group) && !matches!(state, Some("Z" | "X" | "x") | None)
+        let fields: Vec<&str> = fields.split_whitespace().collect();
+        let field = |index: usize| {
+            fields
+                .get(index)
+                .and_then(|field| field.parse::<i64>().ok())
+        };
+        if field(2) != Some(i64::from(group)) {
+            return false;
+        }
+        match fields.first() {
+            Some(&("Z" | "X" | "x")) => field(17).is_some_and(|threads| threads > 1),
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// Reports, without reaping, whether the agent's launcher has stopped.
@@ -574,15 +587,20 @@ mod tests {
 
     #[test]
     fn only_running_processes_in_the_group_count_as_members() {
-        let stat = |state: &str, group: &str| {
-            format!("4242 (node (codex) 1) {state} 4241 {group} 4241 34816 4241 4194560")
+        let stat = |state: &str, group: &str, threads: u32| {
+            format!(
+                "4242 (node (codex) 1) {state} 4241 {group} 4241 34816 4241 4194560 \
+                 1170 0 0 0 4 1 0 0 20 0 {threads} 0 1180 1205010432 12000"
+            )
         };
-        assert!(running_in_group(&stat("S", "4241"), 4241));
-        assert!(running_in_group(&stat("R", "4241"), 4241));
-        assert!(running_in_group(&stat("T", "4241"), 4241));
-        assert!(!running_in_group(&stat("Z", "4241"), 4241));
-        assert!(!running_in_group(&stat("X", "4241"), 4241));
-        assert!(!running_in_group(&stat("S", "4240"), 4241));
+        assert!(running_in_group(&stat("S", "4241", 1), 4241));
+        assert!(running_in_group(&stat("R", "4241", 11), 4241));
+        assert!(running_in_group(&stat("T", "4241", 1), 4241));
+        assert!(!running_in_group(&stat("Z", "4241", 1), 4241));
+        assert!(!running_in_group(&stat("X", "4241", 1), 4241));
+        assert!(!running_in_group(&stat("S", "4240", 1), 4241));
         assert!(!running_in_group("garbage", 4241));
+        // The main thread exited while a worker thread still runs.
+        assert!(running_in_group(&stat("Z", "4241", 2), 4241));
     }
 }
