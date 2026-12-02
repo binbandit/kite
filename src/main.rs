@@ -1,4 +1,5 @@
 mod ai;
+mod babysit;
 mod clock;
 mod diff;
 mod git;
@@ -17,6 +18,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use colored::*;
 use std::process::ExitCode;
 
+use crate::babysit::{AgentFlags, Harness};
 use crate::git::{
     Hooks, SAVE_PREFIX, base_remote, check_ref, commit_git, ensure_no_git_operation, execute_git,
     get_default_branch, has_remote, has_staged_changes, has_unmerged_paths,
@@ -111,6 +113,11 @@ Stops on failure. Remote-history replacement still requires confirmation."
         /// How finely to split the saves into commits
         #[arg(short = 'g', long, value_enum, default_value_t)]
         granularity: Granularity,
+        /// Babysit the PR in this terminal until it is merged or closed, with the agent flag given or $KITE_AGENT
+        #[arg(long)]
+        babysit: bool,
+        #[command(flatten)]
+        agent: AgentFlags,
     },
     /// Undo the last quicksave, or the last land when there is no quicksave
     Undo,
@@ -128,7 +135,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     let inside_repo = is_inside_git_repository()?;
-    let _command_lock = if inside_repo {
+    let command_lock = if inside_repo {
         Some(lock_current_worktree()?)
     } else {
         None
@@ -172,21 +179,35 @@ fn run(cli: Cli) -> Result<()> {
             tag,
             no_verify,
             granularity,
-        }) => block_on(ship(
-            PrOptions {
-                draft,
-                base,
-                yes: true,
-            },
-            tag,
-            if no_verify { Hooks::Skip } else { Hooks::Run },
-            granularity,
-        )),
+            babysit,
+            agent,
+        }) => {
+            // Find the agent before anything is saved or published.
+            let harness = babysit
+                .then(|| Harness::locate(agent.chosen()))
+                .transpose()?;
+            let url = block_on(ship(
+                PrOptions {
+                    draft,
+                    base,
+                    yes: true,
+                },
+                tag,
+                if no_verify { Hooks::Skip } else { Hooks::Run },
+                granularity,
+            ))?;
+            let Some(harness) = harness else {
+                return Ok(());
+            };
+            // Babysitting can take hours, and the agent may run Kite itself.
+            drop(command_lock);
+            block_on(harness.babysit(&url))
+        }
         Some(Commands::Undo) => undo(),
     }
 }
 
-fn block_on(future: impl Future<Output = Result<()>>) -> Result<()> {
+fn block_on<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -727,6 +748,24 @@ mod tests {
         assert!(!push);
         assert!(yes);
         assert_eq!(tag.as_deref(), Some("PROJ-1"));
+    }
+
+    #[test]
+    fn ship_takes_one_agent_flag_only_with_babysit() {
+        let parses = |args: &[&str]| Cli::try_parse_from(args).is_ok();
+        assert!(parses(&["kt", "ship", "--babysit"]));
+        assert!(parses(&["kt", "ship", "--babysit", "--claude"]));
+        assert!(parses(&["kt", "ship", "--babysit", "--codex"]));
+        assert!(!parses(&["kt", "ship", "--babysit", "--claude", "--codex"]));
+        assert!(!parses(&["kt", "ship", "--codex"]));
+
+        let Some(Commands::Ship { babysit, agent, .. }) =
+            Cli::parse_from(["kt", "ship", "--babysit", "--codex"]).command
+        else {
+            panic!("`kt ship --babysit --codex` should parse as ship");
+        };
+        assert!(babysit);
+        assert_eq!(agent.chosen(), Some(crate::babysit::Agent::Codex));
     }
 
     #[test]

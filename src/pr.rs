@@ -155,15 +155,17 @@ struct PreparedPr {
 
 pub(crate) async fn create_pull_request(options: PrOptions) -> Result<()> {
     let prepared = prepare_pull_request(&options)?;
-    create_prepared_pull_request(prepared, options).await
+    create_prepared_pull_request(prepared, options).await?;
+    Ok(())
 }
 
+/// Ships the branch and returns its pull request's URL.
 pub(crate) async fn ship(
     options: PrOptions,
     tag: Option<String>,
     hooks: Hooks,
     granularity: Granularity,
-) -> Result<()> {
+) -> Result<String> {
     // Resolve the destination before saving or rewriting anything. Publishing
     // belongs to the PR step so an invalid PR history is never pushed first.
     let mut prepared = prepare_pull_request(&options)?;
@@ -183,7 +185,9 @@ pub(crate) async fn ship(
         );
     }
     prepared.head = check_ref("HEAD").context("Could not resolve landed HEAD")?;
-    create_prepared_pull_request(prepared, options).await
+    create_prepared_pull_request(prepared, options)
+        .await?
+        .context("No pull request was created")
 }
 
 fn prepare_pull_request(options: &PrOptions) -> Result<PreparedPr> {
@@ -262,7 +266,11 @@ fn prepare_pull_request(options: &PrOptions) -> Result<PreparedPr> {
     })
 }
 
-async fn create_prepared_pull_request(prepared: PreparedPr, options: PrOptions) -> Result<()> {
+/// Returns the pull request's URL, or `None` when the draft was declined.
+async fn create_prepared_pull_request(
+    prepared: PreparedPr,
+    options: PrOptions,
+) -> Result<Option<String>> {
     let PreparedPr {
         branch,
         head,
@@ -299,16 +307,16 @@ async fn create_prepared_pull_request(prepared: PreparedPr, options: PrOptions) 
         Ok(draft) => draft,
         Err(error) => {
             print_ai_unavailable(&error);
-            if existing.is_some() {
+            if let Some(existing) = existing {
                 println!("{} Leaving the pull request as is", "·".yellow());
-                return Ok(());
+                return Ok(Some(existing.url));
             }
             fallback_draft(&context)
         }
     };
-    if existing.as_ref().is_some_and(|pr| drafts_match(&draft, pr)) {
+    if let Some(existing) = existing.as_ref().filter(|pr| drafts_match(&draft, pr)) {
         println!("{} Pull request already reflects the branch", "✓".green());
-        return Ok(());
+        return Ok(Some(existing.url.clone()));
     }
 
     println!("{} Draft:", "·".cyan());
@@ -320,7 +328,7 @@ async fn create_prepared_pull_request(prepared: PreparedPr, options: PrOptions) 
     };
     if !options.yes && !confirm(question)? {
         println!("{} Aborted - no pull request changes made", "·".red());
-        return Ok(());
+        return Ok(None);
     }
     ensure_branch_unchanged(&context.branch, &head)?;
 
@@ -338,13 +346,15 @@ async fn create_prepared_pull_request(prepared: PreparedPr, options: PrOptions) 
                 &draft.body,
             ])?;
             println!("{} Updated {}", "✓".green(), existing.url);
+            Ok(Some(existing.url))
         }
         None => {
             let url = gh_pr_create(&target.url, &draft, &head_ref, &context.base, options.draft)?;
-            println!("{} {}", "✓".green(), url.trim());
+            let url = url.trim();
+            println!("{} {url}", "✓".green());
+            Ok(Some(url.to_string()))
         }
     }
-    Ok(())
 }
 
 fn ensure_branch_unchanged(branch: &str, head: &str) -> Result<()> {
@@ -377,7 +387,7 @@ fn normalize_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn gh(args: &[&str]) -> Result<String> {
+pub(crate) fn gh(args: &[&str]) -> Result<String> {
     let output = Command::new("gh")
         .args(args)
         .current_dir(repo_root()?)
