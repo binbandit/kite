@@ -89,7 +89,7 @@
 - The branch is already published when the preview appears. Declining prevents PR creation or editing, not the earlier push.
 - `--draft` creates a draft pull request and does not convert an existing PR. The base defaults to the existing PR's base when one exists, otherwise the default branch GitHub reports for the target repository (falling back to the base remote's recorded `HEAD`). `--base` overrides the default for new PRs; a mismatch with an existing PR's base is an error. Multiple matching open PRs also stop the command.
 
-### `kt ship [--draft] [--base <branch>] [--tag|-t <tag>] [--no-verify] [--granularity|-g coarse|fine|per-save]`
+### `kt ship [--draft] [--base <branch>] [--tag|-t <tag>] [--no-verify] [--granularity|-g coarse|fine|per-save] [--babysit [--claude|--codex]]`
 
 - Combine quicksave, land, publish, and PR creation or refresh. Equivalent workflow to `kt && kt land -yp && kt pr -y`, but validate the PR destination before saving and publish once through the PR step after checking the landed history.
 - Automatically accept land and PR previews; there is no `--yes` flag. Keep the normal hooks, explicit push leases, and confirmation before discarding remote commits the land did not replace.
@@ -99,6 +99,8 @@
 - Stop at the first error; completed steps remain. AI planning errors leave the quicksave intact and require interactive `kt land` for manual messages. Failed publication leaves local commits; failed PR writes may leave a published branch. After fixing the cause, rerun `kt ship` or the remaining command.
 - Clean saves and lands with no pending saves are no-ops, so shipping can resume after a partial success or refresh an existing PR. Buried saves or no commits relative to the base stop before publishing.
 - Never merge the PR. `kt undo` handles the saved or landed history as usual and does not remove the PR.
+- `--babysit` runs the chosen agent interactively in the current terminal after the PR step, with a first prompt asking it to babysit the PR using bin-stack's `babysit-pr` skill. `--claude` and `--codex` choose the agent and need `--babysit`; without either, `KITE_AGENT` names it, and with neither Kite stops. The agent's program must be an executable on `PATH` (on Windows, an `.exe` or `.cmd`). Both are checked before saving.
+- While babysitting, Kite releases its worktree lock and checks `gh pr view <url> --json state` every 30 seconds, killing a check after 20 seconds and retrying failed checks. The agent runs in its own process group as the terminal's foreground job, and Kite follows it when it is suspended. A merged or closed PR, or an interrupt, terminate, or hangup signal to Kite, sends SIGTERM to the agent's whole process group (a Windows job object is terminated instead), then a kill after five seconds, and restores the terminal modes; after a kill it also turns off the alternate screen, bracketed paste, mouse and focus reporting. An interrupt exits with an error. The agent exiting on its own, with everything it started, ends babysitting; a nonzero exit is an error naming the PR.
 
 ### `kt undo`
 
@@ -134,6 +136,10 @@
   - strips a trailing `/responses`
   - strips a trailing `/chat/completions`
   - appends `/v1` when it is missing
+
+## Babysitting environment variable
+
+- `KITE_AGENT`: the agent `kt ship --babysit` uses when no agent flag is given (`claude` or `codex`)
 
 ## Practical preflight checks
 

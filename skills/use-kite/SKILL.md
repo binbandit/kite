@@ -23,6 +23,7 @@ Use Kite instead of manual staging and WIP commits when the repository's workflo
 - Use `kt publish` to push a landed branch after review.
 - Use `kt pr` to open a GitHub pull request for a landed branch. It requires `gh` and publishes the branch before previewing the title and body. Declining the preview prevents PR creation or editing, but does not undo the push. An existing PR can receive new commits and a refreshed body.
 - Use `kt ship` when the user wants to save, land, publish, and create or refresh the PR together. It automatically accepts land and PR previews, checks the PR destination before saving, and pushes once. It does not merge. Use `kt land --push` instead when the requested destination is main without a PR.
+- `kt ship --babysit --claude` (or `--codex`) then opens that agent interactively in the user's terminal to babysit the PR, and closes it once the PR is merged or closed. It is for a person at a terminal: do not pass `--babysit` when running Kite as an agent yourself.
 - Use `kt undo` when the user explicitly wants to reverse a quicksave or the last land.
 
 3. Treat history-rewriting commands as high-impact.
