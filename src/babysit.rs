@@ -402,11 +402,20 @@ mod tests {
         assert!(error.contains("KITE_AGENT is `gpt`"), "{error}");
     }
 
+    /// Writes a program that a test is about to run, through a child process.
+    /// Written from here, the file would for a moment be open for writing in
+    /// this process. A test on another thread that forks in that moment hands
+    /// the open file to its child, and until that child runs its own program
+    /// Linux refuses to run the file: "Text file busy".
     #[cfg(unix)]
     fn executable(path: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        let written = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(written.success());
     }
 
     #[cfg(unix)]
