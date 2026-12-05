@@ -91,26 +91,26 @@ mod platform {
             })
         }
 
-        /// Waits until the agent and every process it started have exited,
-        /// following it when it is suspended. Cancelling this is safe.
+        /// Waits until the agent exits, following it when it is suspended.
+        /// Processes it started may still be running. Cancelling this is safe.
         pub(crate) async fn wait(&mut self) -> Result<ExitStatus> {
-            let status = loop {
+            loop {
                 tokio::select! {
-                    status = self.child.wait() => break status.context("Could not wait for the agent")?,
+                    status = self.child.wait() => return status.context("Could not wait for the agent"),
                     _ = self.changes.recv() => self.follow_suspend(),
                 }
-            };
-            // A launcher can exit while the agent it started keeps the terminal.
-            while group_alive(self.group) {
-                time::sleep(MEMBER_POLL).await;
             }
-            self.ended = true;
-            Ok(status)
         }
 
         /// Asks every process in the agent's group to exit, so a terminal UI
         /// can restore the screen, and kills the group after `grace`.
         pub(crate) async fn stop(&mut self, grace: Duration) -> Result<Stop> {
+            // An agent that quit may have left nothing running, and a group
+            // with no members must not be signalled.
+            if !group_alive(self.group) {
+                self.ended = true;
+                return Ok(Stop::Exited);
+            }
             self.signal(libc::SIGTERM);
             // A suspended agent only sees SIGTERM once it is continued.
             self.signal(libc::SIGCONT);
@@ -397,23 +397,25 @@ mod platform {
             })
         }
 
+        /// Waits until the agent exits. Processes it started may still be running.
         pub(crate) async fn wait(&mut self) -> Result<ExitStatus> {
-            let status = self
-                .child
+            self.child
                 .wait()
                 .await
-                .context("Could not wait for the agent")?;
-            while self.job.has_processes() {
-                time::sleep(MEMBER_POLL).await;
-            }
-            Ok(status)
+                .context("Could not wait for the agent")
         }
 
         /// Windows has no signal asking a console program to exit, so the
         /// agent and everything it started are terminated straight away.
         pub(crate) async fn stop(&mut self, _grace: Duration) -> Result<Stop> {
+            if !self.job.has_processes() {
+                return Ok(Stop::Exited);
+            }
             self.job.terminate();
             self.wait().await?;
+            while self.job.has_processes() {
+                time::sleep(MEMBER_POLL).await;
+            }
             Ok(Stop::Killed)
         }
 

@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use super::commits::{Staging, Tip, create_commits};
+use super::commits::{Tip, create_commits, saved_entries};
 use super::state::TRANSACTION_REF_PREFIX;
 use super::windows::{WindowPlan, name_saves};
 use crate::git::{
     Hooks, KiteBase, changed_paths, check_ref, current_worktree_key, empty_tree, execute_git,
-    execute_git_with, short_sha,
+    execute_git_with, repo_root, short_sha,
 };
 
 /// Private checkouts live in a folder named after their land transaction, so
@@ -53,6 +53,32 @@ pub(super) fn land_windows(
     execute_git(&["read-tree", "-m", "-u", pre_land_sha, "HEAD"])
         .context("Could not update the files commit hooks changed")?;
     Ok(hook_changes)
+}
+
+/// Refuses a land whose commit hooks the private checkout would not find. A
+/// relative `core.hooksPath` resolves inside whichever checkout commits, so
+/// a hooks directory the saves do not hold (husky generates one that ignores
+/// itself) does not exist there, and Git would commit without running any.
+pub(super) fn ensure_hooks_reach_private_checkout() -> Result<()> {
+    // Unset means Git's own hooks directory, which every checkout shares.
+    let Ok(configured) = execute_git(&["config", "--type=path", "--get", "core.hooksPath"]) else {
+        return Ok(());
+    };
+    let hooks_path = configured.trim_end_matches('\n');
+    // A relative path names a directory in each checkout. One that is not
+    // here either holds no hooks to skip, as when the setting is a global
+    // convention this repository does not follow.
+    let skipped = Path::new(hooks_path).is_relative()
+        && repo_root()?.join(hooks_path).is_dir()
+        // Any entry counts: a hooks path can be a tracked symlink to the
+        // directory that holds them.
+        && execute_git(&["cat-file", "-e", &format!("HEAD:{hooks_path}")]).is_err();
+    if skipped {
+        anyhow::bail!(
+            "Commit hooks live in `{hooks_path}` (core.hooksPath), which the saves do not include. This granularity commits in a private checkout of the saved files, where Git would find no hooks and run none. Land with the default granularity to run them, or pass --no-verify to skip them. No history was rewritten."
+        );
+    }
+    Ok(())
 }
 
 /// Removes the private checkout an interrupted land left behind, if any.
@@ -171,8 +197,7 @@ fn land_window(
         None => execute_git(&["read-tree", "--empty"])?,
     };
 
-    let (tip, hook_changes) =
-        create_commits(&window.commits, hooks, &Staging::Saved(&entries), tip)?;
+    let (tip, hook_changes) = create_commits(&window.commits, hooks, &entries, tip)?;
     for path in changed_paths(&target, &tip.tree)? {
         if !hook_changes.contains(&path) {
             anyhow::bail!(
@@ -182,21 +207,6 @@ fn land_window(
         }
     }
     Ok((tip, hook_changes))
-}
-
-/// Each path that changed between saves `from` and `to`, with the
-/// `--index-info` record that sets it to its entry in `to`.
-fn saved_entries(from: &str, to: &str) -> Result<HashMap<String, String>> {
-    let changes = execute_git(&[
-        "diff-tree",
-        "-r",
-        "-z",
-        "--no-renames",
-        "--ignore-submodules=none",
-        from,
-        to,
-    ])?;
-    index_records(&changes)
 }
 
 /// `tree` with `entries` applied, written through a scratch index so the
@@ -232,26 +242,6 @@ fn apply_entries(tree: &str, entries: &HashMap<String, String>) -> Result<String
     })();
     let _ = std::fs::remove_file(&index);
     written
-}
-
-/// Turns `diff-tree -z` records (`:old new old-oid new-oid status`, then the
-/// path) into `--index-info` records that set each path to its new entry. A
-/// deleted path has mode 0, which removes it; a submodule keeps mode 160000
-/// and its commit.
-fn index_records(raw: &str) -> Result<HashMap<String, String>> {
-    let mut fields = raw.split('\0');
-    let mut records = HashMap::new();
-    while let Some(header) = fields.next().filter(|header| !header.is_empty()) {
-        let path = fields
-            .next()
-            .with_context(|| format!("diff-tree record {header:?} has no path"))?;
-        let parts: Vec<&str> = header.trim_start_matches(':').split(' ').collect();
-        let [_, mode, _, oid, _] = parts.as_slice() else {
-            anyhow::bail!("Unexpected diff-tree record {header:?}");
-        };
-        records.insert(path.to_string(), format!("{mode} {oid}\t{path}\0"));
-    }
-    Ok(records)
 }
 
 /// A linked worktree outside the repository, inside an owner-only folder
@@ -345,29 +335,6 @@ fn remove_checkout(path: &Path, folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn diff_tree_records_become_index_records() {
-        let zero = "0".repeat(40);
-        let old = "1".repeat(40);
-        let new = "2".repeat(40);
-        let raw = format!(
-            ":100644 100644 {old} {new} M\0src/a.rs\0:100644 000000 {old} {zero} D\0gone\nline.txt\0:000000 120000 {zero} {new} A\0link\0:160000 160000 {old} {new} M\0module\0"
-        );
-
-        let records = index_records(&raw).unwrap();
-        assert_eq!(records.len(), 4);
-        assert_eq!(records["src/a.rs"], format!("100644 {new}\tsrc/a.rs\0"));
-        assert_eq!(
-            records["gone\nline.txt"],
-            format!("000000 {zero}\tgone\nline.txt\0")
-        );
-        assert_eq!(records["link"], format!("120000 {new}\tlink\0"));
-        // A submodule pointer is staged as the commit it was saved at.
-        assert_eq!(records["module"], format!("160000 {new}\tmodule\0"));
-        assert!(index_records("").unwrap().is_empty());
-        index_records(":100644 100644 x\0").expect_err("a malformed record must not be guessed at");
-    }
 
     #[test]
     fn checkouts_are_named_after_their_transaction() {

@@ -1,10 +1,44 @@
 use anyhow::Result;
 use colored::*;
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// Prints a line to stdout like `println!`, but ignores a failed write.
+/// `println!` panics once the reader has gone away (`kt land | head`), and
+/// that panic would end a command partway through its work: after history was
+/// rewritten, or before stashed work was restored. Finishing the work matters
+/// more than the message. `clippy::print_stdout` keeps `println!` out.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::ui::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+/// `say!` without the line ending, for text that brings its own.
+macro_rules! say_raw {
+    ($($arg:tt)*) => {
+        $crate::ui::write_stdout(format_args!($($arg)*))
+    };
+}
+
+pub(crate) use {say, say_raw};
+
+#[cfg(not(test))]
+pub(crate) fn write_stdout(text: std::fmt::Arguments<'_>) {
+    let _ = io::stdout().write_fmt(text);
+}
+
+/// Unit tests run commands in-process, and libtest captures `print!` but not
+/// direct writes to stdout, which would otherwise land in the test log.
+#[cfg(test)]
+#[allow(clippy::print_stdout)]
+pub(crate) fn write_stdout(text: std::fmt::Arguments<'_>) {
+    print!("{text}");
+}
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_TICK: Duration = Duration::from_millis(80);
@@ -13,7 +47,15 @@ const SPINNER_TICK: Duration = Duration::from_millis(80);
 /// clears its line, including on early returns through `?`.
 pub(crate) struct Spinner {
     message: Arc<Mutex<String>>,
-    animation: Option<(Sender<()>, JoinHandle<()>)>,
+    line: Line,
+}
+
+/// What the spinner has put on the terminal.
+enum Line {
+    /// Stdout is not a terminal, so nothing is drawn.
+    Hidden,
+    Still,
+    Animated(Sender<()>, JoinHandle<()>),
 }
 
 impl Spinner {
@@ -22,7 +64,7 @@ impl Spinner {
         if !io::stdout().is_terminal() {
             return Self {
                 message,
-                animation: None,
+                line: Line::Hidden,
             };
         }
 
@@ -32,9 +74,7 @@ impl Spinner {
         let animation = std::thread::spawn(move || {
             for frame in SPINNER_FRAMES.iter().cycle() {
                 let text = shown.lock().map(|text| text.clone()).unwrap_or_default();
-                // Clear the rest of the line in case the text got shorter.
-                print!("\r{} {}... \x1b[K", frame.cyan(), text);
-                let _ = io::stdout().flush();
+                draw(frame, &text);
                 match stopped.recv_timeout(SPINNER_TICK) {
                     Err(RecvTimeoutError::Timeout) => continue,
                     _ => break,
@@ -44,7 +84,26 @@ impl Spinner {
 
         Self {
             message,
-            animation: Some((stop, animation)),
+            line: Line::Animated(stop, animation),
+        }
+    }
+
+    /// For a step that runs git against a remote. Git and ssh ask for
+    /// credentials, passphrases and host keys on the terminal, on the line
+    /// the spinner owns, and an animation redraws over the question within a
+    /// tick, leaving the command looking hung. This draws the line once and
+    /// leaves it alone, so the question stays readable after it.
+    pub(crate) fn still(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let line = if io::stdout().is_terminal() {
+            draw(SPINNER_FRAMES[0], &message);
+            Line::Still
+        } else {
+            Line::Hidden
+        };
+        Self {
+            message: Arc::new(Mutex::new(message)),
+            line,
         }
     }
 
@@ -89,7 +148,7 @@ impl Progress {
         if self.interactive {
             self.spinner.set_message(progress);
         } else if self.tenths() > before {
-            println!("{} {}", "·".dimmed(), progress.dimmed());
+            say!("{} {}", "·".dimmed(), progress.dimmed());
         }
     }
 
@@ -100,22 +159,37 @@ impl Progress {
 
 impl Drop for Spinner {
     fn drop(&mut self) {
-        let Some((stop, animation)) = self.animation.take() else {
-            return;
-        };
-
-        drop(stop);
-        let _ = animation.join();
-        print!("\r\x1b[2K");
+        match std::mem::replace(&mut self.line, Line::Hidden) {
+            Line::Hidden => return,
+            Line::Still => {}
+            Line::Animated(stop, animation) => {
+                drop(stop);
+                let _ = animation.join();
+            }
+        }
+        say_raw!("\r\x1b[2K");
         let _ = io::stdout().flush();
     }
+}
+
+fn draw(frame: &str, message: &str) {
+    // Clear the rest of the line in case the text got shorter.
+    say_raw!("\r{} {}... \x1b[K", frame.cyan(), message);
+    let _ = io::stdout().flush();
+}
+
+/// Unlike other output, a question that cannot be shown is an error: the
+/// answer would be to something the user never saw.
+fn show_question(question: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let mut stdout = io::stdout();
+    stdout.write_fmt(question)?;
+    stdout.flush()
 }
 
 /// Asks a yes/no question and defaults to "no", so destructive steps always
 /// require an explicit yes.
 pub(crate) fn confirm(question: &str) -> Result<bool> {
-    print!("{} {} [y/N]: ", "·".cyan(), question);
-    io::stdout().flush()?;
+    show_question(format_args!("{} {} [y/N]: ", "·".cyan(), question))?;
 
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;
@@ -128,8 +202,7 @@ pub(crate) fn confirm(question: &str) -> Result<bool> {
 
 /// Asks for one line of input; returns `None` when the answer is blank.
 pub(crate) fn prompt_line(question: &str) -> Result<Option<String>> {
-    print!("{} {}: ", "·".cyan(), question);
-    io::stdout().flush()?;
+    show_question(format_args!("{} {}: ", "·".cyan(), question))?;
 
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -148,8 +221,32 @@ pub(crate) fn flatten_error(error: &str) -> String {
 }
 
 pub(crate) fn print_ai_unavailable(error: &anyhow::Error) {
-    println!("{} AI unavailable", "·".yellow());
-    println!("  {}", flatten_error(&format!("{error:#}")).dimmed());
+    say!("{} AI unavailable", "·".yellow());
+    say!("  {}", flatten_error(&format!("{error:#}")).dimmed());
+}
+
+/// Text from a repository, a remote or a model, made safe to show. A control
+/// character or a bidirectional override in a file name or commit subject
+/// could redraw or reorder the very line a preview asks the user to judge, so
+/// each one is shown as its escape, such as `\u{1b}`. Tabs are kept.
+pub(crate) fn visible(text: &str) -> Cow<'_, str> {
+    fn redraws(character: char) -> bool {
+        (character.is_control() && character != '\t')
+            || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+
+    if !text.chars().any(redraws) {
+        return Cow::Borrowed(text);
+    }
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        if redraws(character) {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    Cow::Owned(shown)
 }
 
 /// Shared wording for the hidden entries in a truncated list.
@@ -177,6 +274,16 @@ mod tests {
         assert_eq!(overflow_note(3, 3), None);
         assert_eq!(overflow_note(2, 3), None);
         assert_eq!(overflow_note(4, 3), Some("… and 1 more".to_string()));
+    }
+
+    #[test]
+    fn visible_escapes_what_would_redraw_or_reorder_a_line() {
+        assert_eq!(visible("src/naïve file\t.rs"), "src/naïve file\t.rs");
+        assert_eq!(
+            visible("docs: fix typo\u{1b}[2K\rfeat: add backdoor"),
+            "docs: fix typo\\u{1b}[2K\\rfeat: add backdoor"
+        );
+        assert_eq!(visible("a\u{202e}gpj.exe"), "a\\u{202e}gpj.exe");
     }
 
     #[test]

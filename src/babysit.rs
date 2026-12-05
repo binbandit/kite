@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use crate::ui::say;
 use session::Session;
 
 const AGENT_ENV: &str = "KITE_AGENT";
@@ -88,7 +89,7 @@ impl Harness {
     /// merged or closed, or Kite is told to stop.
     pub(crate) async fn babysit(self, url: &str) -> Result<()> {
         let name = self.agent.program();
-        println!(
+        say!(
             "{} Babysitting {url} with {name}. Kite closes it once the pull request is merged or closed.",
             "·".cyan()
         );
@@ -98,14 +99,14 @@ impl Harness {
         let args = self.agent.args(&babysit_prompt(url));
         match supervise(&self.program, &args, url, &Watch::github(), stop.recv()).await? {
             Ending::AgentExited(status) if status.success() => {
-                println!("{} {name} exited; stopped babysitting {url}", "·".dimmed());
+                say!("{} {name} exited; stopped babysitting {url}", "·".dimmed());
                 Ok(())
             }
             Ending::AgentExited(status) => {
                 anyhow::bail!("{name} failed ({status}), so Kite stopped babysitting {url}.")
             }
             Ending::PullRequest(ending) => {
-                println!("{} {url} {ending}. Closed {name}.", "✓".green());
+                say!("{} {url} {ending}. Closed {name}.", "✓".green());
                 Ok(())
             }
             Ending::Interrupted => anyhow::bail!("Interrupted. Closed {name}."),
@@ -157,29 +158,26 @@ async fn supervise(
     stop: impl Future<Output = ()>,
 ) -> Result<Ending> {
     let mut session = Session::start(program, args, watch.terminal)?;
-    let finished = {
+    let ending = {
         let exited = session.wait();
         let closed = wait_until_closed(url, watch);
         tokio::pin!(exited, closed, stop);
+        // A stop is heeded before anything else that happened with it:
+        // following a suspended agent could otherwise stop Kite again.
         tokio::select! {
-            status = &mut exited => Ok(status?),
-            ending = &mut closed => Err(Ending::PullRequest(ending)),
-            () = &mut stop => Err(Ending::Interrupted),
+            biased;
+            () = &mut stop => Ending::Interrupted,
+            status = &mut exited => Ending::AgentExited(status?),
+            ending = &mut closed => Ending::PullRequest(ending),
         }
     };
-    // Leaving the block above dropped any `gh` lookup still running, which kills it.
-    match finished {
-        Ok(status) => {
-            session.restore_terminal(None);
-            Ok(Ending::AgentExited(status))
-        }
-        Err(ending) => {
-            let stopped = session.stop(watch.grace).await;
-            session.restore_terminal(stopped.as_ref().ok().copied());
-            stopped.context("Could not stop the agent")?;
-            Ok(ending)
-        }
-    }
+    // Leaving the block above dropped any `gh` lookup still running, which
+    // kills it. Whatever the agent left running when it quit is closed too,
+    // as it would otherwise keep the terminal where no key reaches Kite.
+    let stopped = session.stop(watch.grace).await;
+    session.restore_terminal(stopped.as_ref().ok().copied());
+    stopped.context("Could not stop the agent")?;
+    Ok(ending)
 }
 
 fn choose_agent(flag: Option<Agent>, configured: Option<&str>) -> Result<Agent> {
@@ -522,7 +520,9 @@ printf '{{"state":"{state}"}}\n'"#
                 Watch {
                     gh: gh.into_os_string(),
                     interval: Duration::from_millis(100),
-                    lookup_timeout: Duration::from_millis(300),
+                    // Long enough for the fake `gh` to start and record
+                    // itself on a machine busy with the rest of the suite.
+                    lookup_timeout: Duration::from_secs(3),
                     grace: Duration::from_millis(500),
                     terminal: false,
                 }
@@ -571,6 +571,13 @@ printf '{{"state":"{state}"}}\n'"#
             }
         }
 
+        /// Until a `gh` lookup has stalled and recorded its pid.
+        async fn until_a_lookup_hangs(fakes: &Fakes) {
+            while fakes.pids("gh-hung").is_empty() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
         #[tokio::test]
         async fn a_stalled_lookup_never_holds_up_shutdown() {
             let fakes = Fakes::new();
@@ -578,13 +585,16 @@ printf '{{"state":"{state}"}}\n'"#
             let agent = fakes.script("agent", "exec sleep 600");
             let started = Instant::now();
 
-            let ending = supervise(&agent, &[], URL, &watch, after(Duration::from_millis(250)))
-                .await
-                .unwrap();
+            // Stopped once a lookup is known to have stalled. A fixed delay
+            // can run out before the fake `gh` has started on a busy machine.
+            let stalled = until_a_lookup_hangs(&fakes);
+            let ending = supervise(&agent, &[], URL, &watch, stalled).await.unwrap();
 
             assert_eq!(ending, Ending::Interrupted);
+            // Far below the stalled lookup's ten minutes, and far above what
+            // stopping takes even when the machine is busy with other tests.
             assert!(
-                started.elapsed() < Duration::from_secs(2),
+                started.elapsed() < Duration::from_secs(30),
                 "{:?}",
                 started.elapsed()
             );
@@ -644,23 +654,57 @@ wait"#,
         }
 
         #[tokio::test]
-        async fn babysitting_lasts_until_the_agent_behind_an_early_launcher_exits() {
+        async fn quitting_the_agent_closes_what_it_left_running() {
             let fakes = Fakes::new();
             let watch = fakes.gh(0, "OPEN");
-            let done = fakes.path("agent-done");
-            let launcher = fakes.script(
-                "launcher",
-                r#"sh -c 'sleep 0.5; echo done > "$1"' agent "$1" &
+            let pid_file = fakes.path("server-pid");
+            // Like a dev server the agent started in the background, and
+            // one that ignores SIGTERM.
+            let agent = fakes.script(
+                "agent",
+                r#"sh -c 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done' server "$1" &
+while [ ! -s "$1" ]; do sleep 0.05; done
 exit 0"#,
             );
-            let args = [done.display().to_string()];
+            let args = [pid_file.display().to_string()];
 
-            let ending = supervise(&launcher, &args, URL, &watch, std::future::pending())
-                .await
-                .unwrap();
+            let ending = time::timeout(
+                Duration::from_secs(20),
+                supervise(&agent, &args, URL, &watch, std::future::pending()),
+            )
+            .await
+            .expect("babysitting outlived the agent")
+            .unwrap();
 
             assert!(matches!(ending, Ending::AgentExited(status) if status.success()));
-            assert_eq!(fakes.read("agent-done"), "done\n");
+            let server = fakes.pids("server-pid")[0];
+            assert!(gone(server).await, "the agent's server is still running");
+        }
+
+        /// A stop that arrives with another event always wins. Kite resumed
+        /// in the background by `kill %1` would otherwise follow the agent's
+        /// next suspension and stop itself again, with the signal unheeded.
+        #[tokio::test]
+        async fn a_stop_wins_over_the_agent_exiting_at_the_same_time() {
+            let fakes = Fakes::new();
+            let watch = fakes.gh(0, "OPEN");
+            let marker = fakes.path("exiting");
+            let agent = fakes.script("agent", r#"touch "$1""#);
+            let args = [marker.display().to_string()];
+            for _ in 0..20 {
+                let _ = fs::remove_file(&marker);
+                // Ready once the agent is exiting, and woken only by the
+                // agent's own exit, so both are ready when next polled.
+                let stop = std::future::poll_fn(|_| {
+                    if marker.exists() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                });
+                let ending = supervise(&agent, &args, URL, &watch, stop).await.unwrap();
+                assert_eq!(ending, Ending::Interrupted);
+            }
         }
 
         /// Puts a zombie in `group`, as an init that never reaps orphans

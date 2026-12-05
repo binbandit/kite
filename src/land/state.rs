@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Where the pre-land `HEAD` is parked so `kt undo` can restore it, plus the
-/// local config keys recording which branch that land belongs to — or
-/// `DETACHED_TARGET` when it was landed on a detached `HEAD` — where it left
+/// local config keys recording which branch that land belongs to - or
+/// `DETACHED_TARGET` when it was landed on a detached `HEAD` - where it left
 /// `HEAD`, and which linked worktree owns the marker.
 pub(super) const PRE_LAND_REF: &str = "refs/kite/pre_land";
 pub(super) const PRE_LAND_BRANCH_KEY: &str = "kite.preland.branch";

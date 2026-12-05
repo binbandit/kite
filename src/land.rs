@@ -7,7 +7,7 @@ mod replay;
 mod stash;
 mod state;
 mod windows;
-use commits::{Staging, Tip, create_commits, verify_saved_tree};
+use commits::{Tip, create_commits, saved_entries, verify_saved_tree};
 pub(crate) use publish::publish_current_branch;
 use recovery::{branch_checked_out_elsewhere, ensure_no_land_in_progress, restore_head};
 pub(crate) use recovery::{recovery_blocks_commands, undo};
@@ -23,10 +23,13 @@ use crate::diff::ChangedFiles;
 use crate::git::{
     Head, Hooks, KiteBase, branch_to_publish, changed_paths, check_ref, current_worktree_key,
     ensure_no_git_operation, execute_git, has_head_commit, has_remote, has_unmerged_paths,
-    head_position, kite_save_stack, saved_changes,
+    head_position, kite_save_stack, repo_root, saved_changes,
 };
 use crate::synth::{CommitGroup, normalize_groups, sanitize_commit_message, synthesize_groups};
-use crate::ui::{Spinner, confirm, overflow_note, pluralize, print_ai_unavailable, prompt_line};
+use crate::ui::{
+    Spinner, confirm, overflow_note, pluralize, print_ai_unavailable, prompt_line, say, say_raw,
+    visible,
+};
 
 /// How many files to list under a planned commit before summarizing. The plan
 /// is the last thing shown before history is rewritten, and one that scrolls
@@ -102,7 +105,7 @@ pub(crate) async fn land(options: LandOptions) -> Result<()> {
         return Ok(());
     };
 
-    let Some(mut plan) = plan_land(&scope, granularity, auto_confirm).await? else {
+    let Some(mut plan) = plan_land(&scope, granularity, hooks, auto_confirm).await? else {
         return Ok(());
     };
     if let Some(tag) = tag.as_deref() {
@@ -117,13 +120,13 @@ pub(crate) async fn land(options: LandOptions) -> Result<()> {
         } else {
             "removes them"
         };
-        println!(
+        say!(
             "{} These {} cancel out. Landing {outcome} without changing any files.",
             "·".cyan(),
             pluralize(scope.save_count, "save")
         );
     }
-    print!("{}", plan.render(scope.save_count));
+    say_raw!("{}", plan.render(scope.save_count));
 
     let question = if push {
         "Rewrite history and publish?"
@@ -131,7 +134,7 @@ pub(crate) async fn land(options: LandOptions) -> Result<()> {
         "Rewrite history?"
     };
     if !auto_confirm && !confirm(question)? {
-        println!("{} Aborted - no history changed", "·".red());
+        say!("{} Aborted - no history changed", "·".red());
         return Ok(());
     }
 
@@ -158,18 +161,18 @@ pub(crate) async fn land(options: LandOptions) -> Result<()> {
     landed?;
 
     if push {
-        println!("{} Landed", "✓".green());
+        say!("{} Landed", "✓".green());
         publish_current_branch().context("Landed locally, but publishing failed")?;
     } else if !has_remote() {
-        println!("{} Landed", "✓".green());
+        say!("{} Landed", "✓".green());
     } else if matches!(head_position(), Ok(Head::Detached(_))) {
-        println!(
+        say!(
             "{} Landed - HEAD is detached; create a branch with {} to publish",
             "✓".green(),
             "git switch -c <name>".bold()
         );
     } else {
-        println!(
+        say!(
             "{} Landed - review, then {} or {}",
             "✓".green(),
             "kt publish".bold(),
@@ -192,15 +195,23 @@ fn empty_initial_commit() -> CommitGroup {
 async fn plan_land(
     scope: &LandScope,
     granularity: Granularity,
+    hooks: Hooks,
     auto_confirm: bool,
 ) -> Result<Option<LandPlan>> {
     if granularity != Granularity::Coarse && !scope.files.paths().is_empty() {
+        // Checked before any request is made: this plan can only be built in
+        // the private checkout.
+        if hooks == Hooks::Run {
+            replay::ensure_hooks_reach_private_checkout()?;
+        }
         // No manual fallback: one hand-written message cannot stand in for a
         // history of commits, and an error leaves the saves as they are.
         return plan_history(&scope.base, scope.save_count, granularity)
             .await
             .map(|plan| Some(LandPlan::History(plan)));
     }
+    // Staged in this checkout, so checked before any request is made.
+    ensure_checked_out(scope.files.paths())?;
     let Some(mut commits) = plan_commits(&scope.files, auto_confirm).await? else {
         return Ok(None);
     };
@@ -230,7 +241,7 @@ async fn plan_commits(
                 );
             }
             let Some(message) = prompt_line("One commit message (blank to abort)")? else {
-                println!("{} Aborted - no history changed", "·".red());
+                say!("{} Aborted - no history changed", "·".red());
                 return Ok(None);
             };
             Ok(Some(vec![CommitGroup {
@@ -246,7 +257,7 @@ async fn plan_commits(
 /// never gets its work put away first and its diagnosis second.
 fn land_preflight(push: bool) -> Result<Option<String>> {
     if !has_head_commit() {
-        println!(
+        say!(
             "{} No commits yet - make an initial commit before landing",
             "·".yellow()
         );
@@ -256,8 +267,8 @@ fn land_preflight(push: bool) -> Result<Option<String>> {
     ensure_no_git_operation("kt land")?;
     ensure_no_land_in_progress()?;
 
-    // Landing itself works on a detached HEAD — it moves HEAD onto the landed
-    // commits — but publishing needs a branch name. Checked here so it reports
+    // Landing itself works on a detached HEAD - it moves HEAD onto the landed
+    // commits - but publishing needs a branch name. Checked here so it reports
     // before any work is done, rather than after the rewrite has happened and
     // there is nothing left to do but the push that cannot run.
     if push {
@@ -284,7 +295,7 @@ fn collect_land_scope(allow_dirty: bool, status: &str) -> Result<Option<LandScop
     }
 
     let Some(stack) = kite_save_stack()? else {
-        println!(
+        say!(
             "{} {}",
             "·".dimmed(),
             "nothing to land - create saves with `kt` first".dimmed()
@@ -341,14 +352,14 @@ fn render_land_plan(commits: &[CommitGroup], save_count: usize) -> String {
         // read before history is rewritten.
         let mut lines = commit.message.lines();
         let subject = lines.next().unwrap_or("").trim();
-        plan.push_str(&format!("  {}. {}\n", index + 1, subject.bold()));
+        plan.push_str(&format!("  {}. {}\n", index + 1, visible(subject).bold()));
 
         let body: Vec<&str> = lines
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect();
         for line in body.iter().take(MAX_PLAN_BODY_LINES_SHOWN) {
-            plan.push_str(&format!("     {}\n", line.dimmed()));
+            plan.push_str(&format!("     {}\n", visible(line).dimmed()));
         }
         if let Some(note) = overflow_note(body.len(), MAX_PLAN_BODY_LINES_SHOWN) {
             plan.push_str(&format!("     {}\n", note.dimmed()));
@@ -360,7 +371,7 @@ fn render_land_plan(commits: &[CommitGroup], save_count: usize) -> String {
         for (position, file) in commit.files[..shown].iter().enumerate() {
             let last = position + 1 == shown && overflow.is_none();
             let glyph = if last { "└─" } else { "├─" };
-            plan.push_str(&format!("     {} {}\n", glyph.dimmed(), file));
+            plan.push_str(&format!("     {} {}\n", glyph.dimmed(), visible(file)));
         }
         if let Some(note) = overflow {
             plan.push_str(&format!("     {} {}\n", "└─".dimmed(), note.dimmed()));
@@ -379,10 +390,38 @@ fn execute_land(base: &KiteBase, commits: &[CommitGroup], hooks: Hooks) -> Resul
     }
 
     run_land_transaction(|pre_land_sha, transaction_ref| {
+        let entries = saved_entries(&base.tree_ish()?, pre_land_sha)?;
         prepare_landing_head(base, pre_land_sha, transaction_ref)?;
-        create_commits(commits, hooks, &Staging::Worktree, Tip::current()?)
+        create_commits(commits, hooks, &entries, Tip::current()?)
             .map(|(_, hook_changes)| hook_changes)
     })
+}
+
+/// Refuses saved files a sparse checkout leaves out of this checkout. The
+/// index marks them as not checked out, and staging a saved entry replaces
+/// that mark, so the file would look deleted here from then on.
+fn ensure_checked_out(saved: &[String]) -> Result<()> {
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let saved: HashSet<&str> = saved.iter().map(String::as_str).collect();
+    let root = repo_root()?;
+    // `S` tags an entry the index marks as skipped in the working tree.
+    let tagged = execute_git(&["ls-files", "-t", "-z"])?;
+    let mut left_out = tagged
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("S "))
+        .filter(|path| saved.contains(path) && root.join(path).symlink_metadata().is_err());
+    let Some(first) = left_out.next() else {
+        return Ok(());
+    };
+    let others = match left_out.count() {
+        0 => String::new(),
+        more => format!(" and {}", pluralize(more, "other file")),
+    };
+    anyhow::bail!(
+        "The saves change {first:?}{others}, which this sparse checkout leaves out, and staging here would make that look deleted. Land with `--granularity fine`, which commits in a private checkout, or check it out first with `git sparse-checkout add`."
+    )
 }
 
 fn execute_windowed_land(base: &KiteBase, windows: &[WindowPlan], hooks: Hooks) -> Result<()> {
@@ -441,7 +480,7 @@ fn run_land_transaction(build: impl FnOnce(&str, &str) -> Result<HashSet<String>
         record_landed_head(&transaction, &landed_head)
             .context("Could not record the landed HEAD for `kt undo`")?;
         if !hook_changes.is_empty() {
-            println!(
+            say!(
                 "{} Included commit-hook changes to {}",
                 "✓".green(),
                 pluralize(hook_changes.len(), "file")

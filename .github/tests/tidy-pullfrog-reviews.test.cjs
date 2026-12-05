@@ -82,6 +82,8 @@ test('keep body findings of every severity, malformed formats, and unanchored wa
   for (const body of [
     summary('ℹ️ Suggestions', '### ℹ️ Nitpicks\nUpdate documentation.'),
     summary('[!CAUTION]', '### 🚨 Migration order\nMigrate first.'),
+    summary('ℹ️ Suggestions', '### ℹ️ Migration order\nMigrate first.\n<!-- finding-id: 42 -->'),
+    summary('ℹ️ Suggestions', '### ℹ️ Cleanup\nRemove this:\n<!-- TODO: drop legacy_table -->'),
     summary('[!IMPORTANT]'),
     '> ℹ️ Custom text with an actionable concern.',
     summary().replace('Pullfrog review metadata.', 'Custom metadata.'),
@@ -118,6 +120,13 @@ test('empty thread replies do not displace the latest substantive summary', asyn
   const reviews = [review(1, 'COMMENTED', {body: summary()}),
     review(2, 'COMMENTED', {body: summary()}), review(3, 'COMMENTED', {body: ''})];
   assert.deepEqual((await run({reviews})).changed, ['1']);
+});
+
+test('empty thread replies after an approval neither hide it nor keep what it retired', async () => {
+  const reply = review(3, 'COMMENTED', {body: ''});
+  assert.deepEqual((await run({reviews: [review(1, 'CHANGES_REQUESTED', {body: summary()}), review(2), reply]})).changed, ['1']);
+  assert.deepEqual((await run({reviews: [review(1, 'COMMENTED', {body: summary()}),
+    review(2, 'APPROVED', {body: ''}), reply]})).changed, []);
 });
 
 test('current-head approval retires unknown summaries; stale approval does not', async () => {
