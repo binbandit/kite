@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::ai::{self, extract_json_block};
+use crate::ai::{self, extract_json_block, without_control_characters};
 use crate::diff::{ChangedFiles, MAX_DIFF_BYTES};
 use crate::git::{is_save_subject, recent_commit_style_examples};
 
@@ -96,14 +96,17 @@ pub(crate) fn commit_style_examples() -> Vec<String> {
     recent_commit_style_examples(MAX_COMMIT_STYLE_EXAMPLES)
 }
 
-/// Retries invalid plans with feedback on file coverage or copied subjects. If all attempts fail, a parsed
-/// plan can still be repaired by `normalize_groups`; otherwise use manual input.
+/// Retries invalid plans with feedback on file coverage, unusable messages or
+/// copied subjects. If all attempts fail, a parsed plan that describes at
+/// least one changed file can still be repaired by `normalize_groups`;
+/// otherwise use manual input.
 pub(crate) async fn synthesize_groups(files: &ChangedFiles) -> Result<Vec<CommitGroup>> {
     plan_groups(files, &commit_style_examples(), None).await
 }
 
 /// Plans one slice of a land that follows history. Like `synthesize_groups`,
-/// a plan that never validates is returned for `normalize_groups` to repair.
+/// a plan that never validates is returned for `normalize_groups` to repair,
+/// unless it describes none of the changed files.
 pub(crate) async fn synthesize_slice(
     files: &ChangedFiles,
     examples: &[String],
@@ -127,18 +130,40 @@ async fn plan_groups(
         schema_name: "commit_groups".to_string(),
         schema: groups_schema(),
     };
-    ai::complete_validated(
+    let groups = ai::complete_validated(
         request,
         MAX_SYNTHESIS_ATTEMPTS,
         parse_groups,
         |groups: &Vec<CommitGroup>| {
-            validate_group_coverage(groups, files.paths()).and_then(|()| {
-                validate_new_subjects(groups.iter().map(|group| group.message.as_str()), examples)
-            })
+            validate_group_coverage(groups, files.paths())
+                .and_then(|()| validate_group_messages(groups))
+                .and_then(|()| {
+                    validate_new_subjects(
+                        groups.iter().map(|group| group.message.as_str()),
+                        examples,
+                    )
+                })
         },
         "Return corrected JSON that assigns every file path from the list exactly once, with messages that describe these changes.",
     )
-    .await
+    .await?;
+    ensure_plan_describes_a_changed_file(&groups, files.paths())?;
+    Ok(groups)
+}
+
+/// A plan that gives none of the changed files a usable message leaves
+/// nothing to repair: landing it would only commit the whole change under
+/// placeholder messages, as if the AI had planned it.
+fn ensure_plan_describes_a_changed_file(groups: &[CommitGroup], paths: &[String]) -> Result<()> {
+    let describes_one = groups
+        .iter()
+        .filter(|group| usable_commit_message(&group.message).is_some())
+        .flat_map(|group| &group.files)
+        .any(|path| paths.contains(path));
+    if !describes_one {
+        anyhow::bail!("The AI plan described none of the changed files");
+    }
+    Ok(())
 }
 
 /// Keeps the plan to exactly the changed files, once each: unknown and
@@ -180,17 +205,37 @@ pub(crate) fn normalize_groups(groups: Vec<CommitGroup>, files: &ChangedFiles) -
     normalized
 }
 
-/// Reject blank messages and save-like subjects, which Kite would mistake
-/// for work that still needs landing.
+/// The usable message, or the fallback in place of one that is not.
 pub(crate) fn sanitize_commit_message(message: &str) -> String {
+    usable_commit_message(message).unwrap_or_else(|| FALLBACK_COMMIT_MESSAGE.to_string())
+}
+
+/// The message as it is committed, without control characters. `None` for a
+/// blank message or a save-like subject, which Kite would mistake for work
+/// that still needs landing.
+pub(crate) fn usable_commit_message(message: &str) -> Option<String> {
+    let message = without_control_characters(message);
     let trimmed = message.trim();
     let subject = commit_subject(trimmed);
+    (!subject.is_empty() && !is_save_subject(&subject)).then(|| trimmed.to_string())
+}
 
-    if subject.is_empty() || is_save_subject(subject) {
-        return FALLBACK_COMMIT_MESSAGE.to_string();
+/// A blank or save-like message would only be replaced by the fallback, so
+/// the model is asked for a real one first.
+fn validate_group_messages(groups: &[CommitGroup]) -> Result<()> {
+    let unusable: Vec<String> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| usable_commit_message(&group.message).is_none())
+        .map(|(index, _)| (index + 1).to_string())
+        .collect();
+    if unusable.is_empty() {
+        return Ok(());
     }
-
-    trimmed.to_string()
+    anyhow::bail!(
+        "Blank or save-like messages in groups {}",
+        unusable.join(", ")
+    );
 }
 
 /// Avoid `minItems`/`minLength`, which some gateways reject. Parsing and
@@ -289,8 +334,17 @@ fn validate_group_coverage(groups: &[CommitGroup], paths: &[String]) -> Result<(
     );
 }
 
-fn commit_subject(message: &str) -> &str {
-    message.trim().lines().next().unwrap_or("").trim()
+/// The subject as Git reports it (`%s`): the first paragraph on one line.
+/// Kite finds saves by that subject, so a check of the first line alone
+/// would let `[kite]` followed by `save` on the next line through.
+fn commit_subject(message: &str) -> String {
+    message
+        .trim()
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Style examples are commits already in history. A model short on evidence
@@ -299,7 +353,7 @@ fn validate_new_subjects<'a>(
     messages: impl IntoIterator<Item = &'a str>,
     examples: &[String],
 ) -> Result<()> {
-    let copied: Vec<&str> = messages
+    let copied: Vec<String> = messages
         .into_iter()
         .map(commit_subject)
         .filter(|subject| {
@@ -646,6 +700,21 @@ index 3333333..4444444 100644
             "chore: update"
         );
         assert_eq!(sanitize_commit_message("   "), "chore: update");
+        // Git joins the first paragraph into the subject it reports.
+        assert_eq!(
+            sanitize_commit_message("[kite]\nsave 09:00:00"),
+            "chore: update"
+        );
+        // Control characters are dropped first, so they cannot hide one.
+        assert_eq!(
+            sanitize_commit_message("[kite]\u{0} save 09:00:00"),
+            "chore: update"
+        );
+        // After a blank line it is the body, and the subject is `[kite]`.
+        assert_eq!(
+            sanitize_commit_message("[kite]\n\nsave 09:00:00"),
+            "[kite]\n\nsave 09:00:00"
+        );
 
         // Mentioning the prefix mid-subject is fine; only the subject counts.
         assert_eq!(
@@ -656,6 +725,39 @@ index 3333333..4444444 100644
             sanitize_commit_message("feat: add thing\n\nWith a body."),
             "feat: add thing\n\nWith a body."
         );
+    }
+
+    /// An escape sequence in a message redraws the plan preview, so what is
+    /// approved is not what is committed.
+    #[test]
+    fn sanitize_commit_message_drops_control_characters() {
+        assert_eq!(
+            sanitize_commit_message("feat: add a\u{1b}[2K\r  1. docs: fix typo\r\n\r\n\tBody."),
+            "feat: add a[2K  1. docs: fix typo\n\n\tBody."
+        );
+    }
+
+    #[test]
+    fn a_plan_must_describe_a_changed_file_to_be_worth_repairing() {
+        let changed = paths(&["src/main.rs", "README.md"]);
+        let group = |message: &str, file: &str| CommitGroup {
+            message: message.to_string(),
+            files: vec![file.to_string()],
+        };
+        let describes =
+            |groups: &[CommitGroup]| ensure_plan_describes_a_changed_file(groups, &changed);
+
+        describes(&[group("feat: all", "src/invented.rs")])
+            .expect_err("nothing of this plan would survive normalization");
+        // Messages the fallback replaces describe nothing either.
+        describes(&[group("", "src/main.rs"), group("[kite]\nsave", "README.md")])
+            .expect_err("every commit would carry the fallback message");
+        // One described file is enough: the rest is the documented repair.
+        describes(&[
+            group("feat: all", "src/invented.rs"),
+            group("docs: readme", "README.md"),
+        ])
+        .expect("a partial plan is repaired, not refused");
     }
 
     #[test]

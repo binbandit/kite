@@ -14,15 +14,16 @@ use clap::ValueEnum;
 use colored::*;
 use jiff::Timestamp;
 
+use super::replay::{commit_hooks_to_carry, ensure_hooks_are_saved};
 use crate::ai;
 use crate::clock;
 use crate::diff::{ChangedFiles, MAX_DIFF_BYTES};
-use crate::git::{KiteBase, Save, changes_between, kite_saves};
+use crate::git::{Hooks, KiteBase, Save, changes_between, kite_saves};
 use crate::synth::{
     CommitGroup, HistorySlice, commit_style_examples, describe_saves, normalize_groups,
     synthesize_slice,
 };
-use crate::ui::{Progress, Spinner, pluralize};
+use crate::ui::{Progress, Spinner, pluralize, visible};
 
 /// How finely `kt land` turns saves into commits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -65,6 +66,9 @@ pub(super) struct HistoryPlan {
     pub(super) granularity: Granularity,
     pub(super) saves: Vec<Save>,
     pub(super) windows: Vec<WindowPlan>,
+    /// The commit hooks Git runs in this checkout that the private one has to
+    /// hold, as paths from a checkout's root. None when hooks are skipped.
+    pub(super) commit_hooks: Vec<String>,
 }
 
 impl HistoryPlan {
@@ -90,9 +94,25 @@ pub(super) async fn plan_history(
     base: &KiteBase,
     save_count: usize,
     granularity: Granularity,
+    hooks: Hooks,
 ) -> Result<HistoryPlan> {
     let saves = kite_saves(save_count)?;
     let windows = read_windows(base, &saves, granularity)?;
+    // This plan can only be built in the private checkout, a window's files
+    // at a time, so the hooks its commits run have to be among them. Checked
+    // before any request is made.
+    let commit_hooks = match hooks {
+        Hooks::Run => commit_hooks_to_carry()?,
+        Hooks::Skip => Vec::new(),
+    };
+    ensure_hooks_are_saved(
+        &commit_hooks,
+        windows
+            .iter()
+            // Saves that cancel out within a window need no commit.
+            .filter(|window| !window.files.paths().is_empty())
+            .map(|window| (&window.saves, window.save.as_str())),
+    )?;
     let examples = Arc::new(commit_style_examples());
     let commits = match granularity {
         Granularity::Coarse | Granularity::Fine => group_each_window(&windows, &examples).await?,
@@ -112,6 +132,7 @@ pub(super) async fn plan_history(
         granularity,
         saves,
         windows,
+        commit_hooks,
     })
 }
 
@@ -364,7 +385,7 @@ pub(super) fn render_history_plan(plan: &HistoryPlan) -> String {
             let subject = commit.message.lines().next().unwrap_or("").trim();
             rendered.push_str(&format!(
                 "  {number:>3}. {} {}\n",
-                subject.bold(),
+                visible(subject).bold(),
                 format!("({})", pluralize(commit.files.len(), "file")).dimmed()
             ));
         }
@@ -512,6 +533,7 @@ mod tests {
                     commits: vec![commit("fix(api): retry webhooks", &["a"])],
                 },
             ],
+            commit_hooks: Vec::new(),
         };
 
         let rendered = render_history_plan(&plan);

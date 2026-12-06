@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 
@@ -31,6 +31,9 @@ struct Checkout {
     /// The checkout's administrative directory, unique to each linked
     /// worktree even when several sit on detached commits.
     git_dir: String,
+    /// The directory every worktree of the repository shares, which holds
+    /// its config file.
+    common_dir: PathBuf,
 }
 
 /// Asked once per directory, in one subprocess: every git call needs the
@@ -48,24 +51,29 @@ fn current_checkout() -> Result<Option<Checkout>> {
     {
         return Ok(Some(checkout.clone()));
     }
-    let Some(paths) = rev_parse_paths(&["--show-toplevel", "--absolute-git-dir"])? else {
+    const PATHS: [&str; 3] = ["--show-toplevel", "--absolute-git-dir", "--git-common-dir"];
+    let Some(paths) = rev_parse_paths(&PATHS)? else {
         return Ok(None);
     };
     // One line each, unless a path itself holds a newline; then ask for them
     // one at a time.
-    let (root, git_dir) = match paths.split_once('\n') {
-        Some((root, git_dir)) if !git_dir.contains('\n') => (root.to_string(), git_dir.to_string()),
-        _ => (
-            rev_parse_paths(&["--show-toplevel"])?.unwrap_or_default(),
-            rev_parse_paths(&["--absolute-git-dir"])?.unwrap_or_default(),
-        ),
+    let lines: Vec<&str> = paths.split('\n').collect();
+    let [root, git_dir, common_dir] = match lines[..] {
+        [root, git_dir, common_dir] => [root, git_dir, common_dir].map(str::to_string),
+        _ => {
+            let one =
+                |path| -> Result<String> { Ok(rev_parse_paths(&[path])?.unwrap_or_default()) };
+            [one(PATHS[0])?, one(PATHS[1])?, one(PATHS[2])?]
+        }
     };
-    if root.is_empty() || git_dir.is_empty() {
+    if root.is_empty() || git_dir.is_empty() || common_dir.is_empty() {
         anyhow::bail!("Could not identify the current Git worktree.");
     }
     let checkout = Checkout {
         root: PathBuf::from(root),
         git_dir,
+        // Git gives this one relative to where it was asked.
+        common_dir: cwd.join(common_dir),
     };
     *cached = Some((cwd, checkout.clone()));
     Ok(Some(checkout))
@@ -97,6 +105,37 @@ fn rev_parse_paths(args: &[&str]) -> Result<Option<String>> {
 
 pub(crate) fn repo_root() -> Result<PathBuf> {
     Ok(checkout()?.root)
+}
+
+/// Whether the repository's own config file could hold a key of `section`,
+/// which is all `git config --local` reads. Every such key sits under a
+/// header that starts `[section`, so a file that never spells one holds none,
+/// and finding that out costs no subprocess. An unreadable file is left for
+/// Git to answer.
+pub(crate) fn local_config_may_hold(section: &str) -> bool {
+    let Ok(checkout) = checkout() else {
+        return true;
+    };
+    let Ok(config) = std::fs::read(checkout.common_dir.join("config")) else {
+        return true;
+    };
+    let header = format!("[{section}");
+    config
+        .windows(header.len())
+        .any(|window| window.eq_ignore_ascii_case(header.as_bytes()))
+}
+
+/// Whether Git could be leaving files out of this checkout as a sparse one.
+/// It reads the directories to keep from one file of its own, and without
+/// that file leaves nothing out, so a "no" costs no subprocess.
+pub(crate) fn sparse_checkout_may_apply() -> bool {
+    let Ok(checkout) = checkout() else {
+        return true;
+    };
+    Path::new(&checkout.git_dir)
+        .join("info/sparse-checkout")
+        .try_exists()
+        .unwrap_or(true)
 }
 
 pub(crate) fn is_inside_git_repository() -> Result<bool> {
@@ -149,13 +188,43 @@ pub(crate) fn lock_current_worktree() -> Result<WorktreeCommandLock> {
 }
 
 fn git_command() -> Result<Command> {
+    Ok(git_command_in(&repo_root()?))
+}
+
+/// Every git subprocess after the checkout is known is built here, so a
+/// setting Kite depends on cannot be left off one call.
+fn git_command_in(dir: &Path) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(repo_root()?);
-    Ok(command)
+    command.current_dir(dir);
+    // `log.showSignature` puts a verification line ahead of every signed
+    // commit, even under `--format`, and each log parser would read it as a
+    // commit.
+    command.args(["-c", "log.showSignature=false"]);
+    command
 }
 
 pub(crate) fn execute_git(args: &[&str]) -> Result<String> {
-    let output = git_command()?
+    Ok(String::from_utf8_lossy_owned(execute_git_bytes(args)?))
+}
+
+/// Git's output exactly as written, for the callers that must tell a path
+/// that is not UTF-8 from one that is.
+pub(crate) fn execute_git_bytes(args: &[&str]) -> Result<Vec<u8>> {
+    run_git(git_command()?, args)
+}
+
+/// Like `execute_git`, but started in `dir` rather than the repository root.
+/// Git refuses to delete the directory it was started in, so a command that
+/// clears untracked files leaves the directory Kite was run from in place.
+pub(crate) fn execute_git_from(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy_owned(run_git(
+        git_command_in(dir),
+        args,
+    )?))
+}
+
+fn run_git(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
+    let output = command
         .args(args)
         .output()
         .with_context(|| format!("Failed 'git {}'", args.join(" ")))?;
@@ -164,7 +233,7 @@ pub(crate) fn execute_git(args: &[&str]) -> Result<String> {
         return Err(git_failure(args, &output));
     }
 
-    Ok(String::from_utf8_lossy_owned(output.stdout))
+    Ok(output.stdout)
 }
 
 /// Git's own explanation, or which command failed when it printed none (as
@@ -173,17 +242,52 @@ fn git_failure(args: &[&str], output: &Output) -> anyhow::Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     match stderr.trim() {
         "" => anyhow::anyhow!("`git {}` failed ({})", args.join(" "), output.status),
-        stderr => anyhow::anyhow!("Git error: {stderr}"),
+        stderr => git_reported(stderr),
     }
 }
 
+const GIT_ERROR: &str = "Git error: ";
+
+/// The error for what Git reported on stderr.
+pub(crate) fn git_reported(stderr: &str) -> anyhow::Error {
+    anyhow::anyhow!("{GIT_ERROR}{}", stderr.trim())
+}
+
+/// Like `execute_git_with`, for a command that can exit zero without having
+/// done all of it: what Git printed on stderr comes back on success, where
+/// the other runners drop it.
+pub(crate) fn execute_git_heeding(args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
+    let output = git_command()?
+        .args(args)
+        .envs(envs.iter().copied())
+        .output()
+        .with_context(|| format!("Failed 'git {}'", args.join(" ")))?;
+
+    if !output.status.success() {
+        return Err(git_failure(args, &output));
+    }
+
+    Ok(String::from_utf8_lossy_owned(output.stderr))
+}
+
+/// The lines Git printed for the failed command `failure` came from, for the
+/// callers that must tell one refusal from another.
+pub(crate) fn git_error_lines(failure: &anyhow::Error) -> Vec<String> {
+    let text = failure.root_cause().to_string();
+    text.strip_prefix(GIT_ERROR)
+        .unwrap_or(&text)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
 /// Like `execute_git`, but with extra environment variables and optional
-/// stdin, for the ref transactions and pathspec lists that are too large or
+/// stdin, for the ref transactions and index records that are too large or
 /// too literal to pass as arguments.
 pub(crate) fn execute_git_with(
     args: &[&str],
     envs: &[(&str, &str)],
-    stdin_data: Option<&str>,
+    stdin_data: Option<&[u8]>,
 ) -> Result<String> {
     let mut command = git_command()?;
     command
@@ -209,7 +313,7 @@ pub(crate) fn execute_git_with(
         let writer = stdin_data.map(|data| {
             use std::io::Write;
             let mut stdin = child.stdin.take().expect("stdin should be piped");
-            scope.spawn(move || stdin.write_all(data.as_bytes()))
+            scope.spawn(move || stdin.write_all(data))
         });
 
         let output = child
@@ -237,10 +341,92 @@ pub(crate) fn execute_git_with(
     Ok(String::from_utf8_lossy_owned(output.stdout))
 }
 
-pub(crate) fn has_staged_changes(status: &str) -> bool {
-    status
-        .lines()
-        .any(|line| line.starts_with(|code: char| code != ' ' && code != '?'))
+/// One entry of `git status --porcelain -z`: its two status codes, and the
+/// path exactly as Git holds it.
+pub(crate) struct StatusEntry<'a> {
+    index: u8,
+    worktree: u8,
+    pub(crate) path: &'a [u8],
+}
+
+impl StatusEntry<'_> {
+    /// Whether the index holds a change to it that is ready to commit.
+    pub(crate) fn is_staged(&self) -> bool {
+        !matches!(self.index, b' ' | b'?')
+    }
+
+    pub(crate) fn is_unmerged(&self) -> bool {
+        is_conflict(self.index, self.worktree)
+    }
+
+    /// Whether `git add -N` marked it. Only a file the index merely intends
+    /// to add can show in the working tree as added, or as the new name of a
+    /// rename or copy: `mv old new && git add -N new` is listed as ` R`.
+    pub(crate) fn is_intent_to_add(&self) -> bool {
+        self.index == b' ' && matches!(self.worktree, b'A' | b'R' | b'C')
+    }
+}
+
+/// The entries of `git status --porcelain -z` output.
+pub(crate) fn status_entries(status: &[u8]) -> Vec<StatusEntry<'_>> {
+    let mut entries = Vec::new();
+    let mut fields = status.split(|&byte| byte == 0);
+    while let Some(field) = fields.next() {
+        let [index, worktree, b' ', path @ ..] = field else {
+            continue;
+        };
+        // A rename or copy is followed by the path it came from, which is
+        // not an entry and must not be read as one.
+        if matches!(index, b'R' | b'C') || matches!(worktree, b'R' | b'C') {
+            fields.next();
+        }
+        entries.push(StatusEntry {
+            index: *index,
+            worktree: *worktree,
+            path,
+        });
+    }
+    entries
+}
+
+/// Unstages everything, as `git reset` does, and leaves the `marked` paths
+/// the way `git add -N` had them. `staged` is what the index holds staged.
+/// Without that list the marks go as well: kept blind, every file Kite added
+/// would come back as a mark beside them.
+pub(crate) fn unstage_keeping_marks(
+    marked: &HashSet<&[u8]>,
+    staged: Option<&[StagedPath]>,
+) -> Result<()> {
+    let (Some(staged), false) = (staged, marked.is_empty()) else {
+        return execute_git(&["reset", "-q"]).map(|_| ());
+    };
+    // The other added paths leave the index first. Left in, one inside what
+    // `HEAD` holds as a file would stop the reset from putting that file
+    // back, and it would stay staged as deleted.
+    let unmarked = staged
+        .iter()
+        .filter(|path| path.added && !marked.contains(path.path.as_slice()))
+        .flat_map(|path| [path.path.as_slice(), b"\0"])
+        .collect::<Vec<_>>()
+        .concat();
+    // If they cannot be dropped the marks go as well: leaving nothing staged
+    // matters more.
+    let keep_marks = unmarked.is_empty()
+        || execute_git_with(
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            &[],
+            Some(&unmarked),
+        )
+        .is_ok();
+    // `--intent-to-add` leaves each path the reset drops from the index, by
+    // now only the marked ones, as a mark. The working tree is not read, so
+    // a mark comes back whatever has become of its file since.
+    let reset: &[&str] = if keep_marks {
+        &["reset", "-q", "--intent-to-add"]
+    } else {
+        &["reset", "-q"]
+    };
+    execute_git(reset).map(|_| ())
 }
 
 /// Whether a commit runs the repository's Git hooks.
@@ -258,7 +444,15 @@ pub(crate) fn commit_git(message: &str, hooks: Hooks) -> Result<()> {
         // --no-verify still runs prepare-commit-msg and post-commit.
         args.extend(["-c", "core.hooksPath=/dev/null"]);
     }
-    args.extend(["commit", "--allow-empty", "-m", message]);
+    // Stored as previewed: `commit.cleanup=strip` would drop `#` lines, such
+    // as a Markdown heading or a line ahead of what then becomes a save subject.
+    args.extend([
+        "commit",
+        "--allow-empty",
+        "--cleanup=whitespace",
+        "-m",
+        message,
+    ]);
 
     let output = git_command()?
         .args(&args)
@@ -355,6 +549,10 @@ pub(crate) fn get_default_branch(base: Option<&str>) -> Result<String> {
         }
     }
 
+    // The branch exists in name only, so nothing can start from it yet.
+    if !has_head_commit() {
+        anyhow::bail!("No commits yet - save your first files with `kt`, then try again.");
+    }
     let current = execute_git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
     let current = current.trim();
     if !current.is_empty() && current != "HEAD" {
@@ -366,7 +564,20 @@ pub(crate) fn get_default_branch(base: Option<&str>) -> Result<String> {
     }
 }
 
-fn recorded_default_branch(remote: &str) -> Option<String> {
+/// Whether a fetch of origin brings every branch, so that a branch with no
+/// tracking ref afterwards is known to be absent there. Only the refspec
+/// `git clone` writes counts. A narrowed one, as in a single-branch or
+/// shallow clone, or a negative one leaves that unknown.
+pub(crate) fn origin_fetches_every_branch() -> bool {
+    execute_git(&["config", "--get-all", "remote.origin.fetch"]).is_ok_and(|refspecs| {
+        refspecs.lines().all(|refspec| !refspec.starts_with('^'))
+            && refspecs.lines().any(|refspec| {
+                refspec.trim_start_matches('+') == "refs/heads/*:refs/remotes/origin/*"
+            })
+    })
+}
+
+pub(crate) fn recorded_default_branch(remote: &str) -> Option<String> {
     let prefix = format!("refs/remotes/{remote}/");
     let output = execute_git(&["symbolic-ref", "--quiet", &format!("{prefix}HEAD")]).ok()?;
     output
@@ -434,6 +645,24 @@ pub(crate) fn head_position() -> Result<Head> {
     Ok(Head::Detached(sha.trim().to_string()))
 }
 
+/// Whether `commit` has history that no branch, tag, or remote-tracking ref
+/// holds, so that moving `HEAD` off it leaves the reflog as the only way back.
+/// `refs/kite/*` does not count: it keeps commits from being collected, not
+/// findable.
+pub(crate) fn has_commits_no_ref_holds(commit: &str) -> Result<bool> {
+    let unheld = execute_git(&[
+        "rev-list",
+        "-n",
+        "1",
+        commit,
+        "--not",
+        "--branches",
+        "--tags",
+        "--remotes",
+    ])?;
+    Ok(!unheld.trim().is_empty())
+}
+
 /// The exact ref to which `HEAD` is symbolic, including Kite's temporary
 /// transaction branch. Ordinary callers should use `head_position`; recovery
 /// needs the full ref so it can prove HEAD is still on the transaction it owns.
@@ -448,7 +677,7 @@ pub(crate) fn head_symbolic_ref() -> Option<String> {
 ///
 /// Only for the commands that push. `git push` has to be told which remote ref
 /// to write and a detached `HEAD` supplies no name, so `kt publish` and `kt pr`
-/// need a real branch — and finding that out after a rewrite would leave the
+/// need a real branch - and finding that out after a rewrite would leave the
 /// user stranded. Everything else uses `head_position` and works detached.
 pub(crate) fn branch_to_publish() -> Result<String> {
     match head_position()? {
@@ -503,16 +732,14 @@ pub(crate) fn ensure_no_git_operation(command: &str) -> Result<()> {
 /// True when the repository is mid-merge, mid-rebase, or otherwise holding
 /// unmerged index entries. Git's own message for this is a wall of hints.
 pub(crate) fn has_unmerged_paths(status: &str) -> bool {
-    status.lines().any(|line| {
-        let mut codes = line.chars();
-        let (Some(index), Some(worktree)) = (codes.next(), codes.next()) else {
-            return false;
-        };
-        index == 'U'
-            || worktree == 'U'
-            || (index == 'A' && worktree == 'A')
-            || (index == 'D' && worktree == 'D')
-    })
+    status.lines().any(
+        |line| matches!(line.as_bytes(), [index, worktree, ..] if is_conflict(*index, *worktree)),
+    )
+}
+
+/// Whether a status entry's two codes are those of an unresolved conflict.
+fn is_conflict(index: u8, worktree: u8) -> bool {
+    index == b'U' || worktree == b'U' || (index == worktree && matches!(index, b'A' | b'D'))
 }
 
 pub(crate) fn is_save_subject(subject: &str) -> bool {
@@ -528,7 +755,7 @@ pub(crate) fn is_ancestor(ancestor: &str, descendant: &str) -> bool {
     execute_git(&["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
 }
 
-/// Subjects of the commits `reference` has that `HEAD` does not — exactly
+/// Subjects of the commits `reference` has that `HEAD` does not - exactly
 /// what a force-push would drop.
 pub(crate) fn subjects_missing_from_head(reference: &str) -> Result<Vec<String>> {
     let output = execute_git(&["log", "--format=%s", &format!("HEAD..{reference}")])?;
@@ -540,6 +767,21 @@ pub(crate) fn subjects_missing_from_head(reference: &str) -> Result<Vec<String>>
             subject => subject.to_string(),
         })
         .collect())
+}
+
+/// Where origin has `branch` right now, asked of origin itself. A tracking
+/// ref cannot always answer that: a fetch refspec limited to other branches
+/// never creates one, and nothing removes one when the branch is deleted on
+/// origin. An error means origin could not be asked, never that the branch
+/// is absent.
+pub(crate) fn origin_branch_tip(branch: &str) -> Result<Option<String>> {
+    let branch_ref = format!("refs/heads/{branch}");
+    let listed = execute_git(&["ls-remote", "origin", &branch_ref])?;
+    // The pattern also matches longer names ending in it, so take the exact ref.
+    Ok(listed.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name == branch_ref).then(|| sha.to_string())
+    }))
 }
 
 /// Kite publishes to origin, regardless of other remotes in the repository.
@@ -586,13 +828,14 @@ fn gh_default() -> Option<(String, String)> {
 /// The remote whose URL points to `repository` (`owner/name`). Without one
 /// there is nothing to fetch the chosen repository's branches from.
 fn remote_for_repository(recorded_on: &str, repository: &str) -> Result<String> {
-    // `name<TAB>url (fetch)` for every remote, with `insteadOf` rewrites applied.
+    // `name<TAB>url (fetch)` for every remote, with `insteadOf` rewrites
+    // applied. A partial clone's line goes on to name its filter: ` [blob:none]`.
     let listed = execute_git(&["remote", "-v"])?;
     let fetch_urls: Vec<(&str, &str)> = listed
         .lines()
         .filter_map(|line| {
             let (remote, url) = line.split_once('\t')?;
-            Some((remote, url.strip_suffix(" (fetch)")?))
+            Some((remote, url.rsplit_once(" (fetch)")?.0))
         })
         .collect();
     if let Some((remote, _)) = fetch_urls.iter().find(|(_, url)| {
@@ -605,7 +848,8 @@ fn remote_for_repository(recorded_on: &str, repository: &str) -> Result<String> 
         .iter()
         .find(|(remote, _)| *remote == recorded_on)
         .and_then(|(_, url)| {
-            split_repository_url(url).map(|(host, _)| format!("{host}{repository}"))
+            split_repository_url(url)
+                .map(|(host, _)| format!("{}{repository}", without_credentials(host)))
         })
         .unwrap_or_else(|| "<url>".to_string());
     anyhow::bail!(
@@ -623,40 +867,90 @@ fn split_repository_url(url: &str) -> Option<(&str, &str)> {
     Some((&path[..owner], &path[owner..]))
 }
 
+/// Drops the `user:password@` of an `http(s)` URL, where either half can be a
+/// token, before the URL is printed. The user of an SSH address is part of the
+/// address and no secret.
+fn without_credentials(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(credentials_end) = rest[..host_end].rfind('@') {
+            return format!("{scheme}://{}", &rest[credentials_end + 1..]);
+        }
+    }
+    url.to_string()
+}
+
 pub(crate) fn check_ref(ref_name: &str) -> Option<String> {
     execute_git(&["rev-parse", "--verify", ref_name])
         .ok()
         .map(|output| output.trim().to_string())
 }
 
-/// Stages exactly these paths, whole, from the worktree.
-///
-/// The list travels over stdin because an argument list has a size limit a
-/// diff touching tens of thousands of files would exceed, and
-/// `--literal-pathspecs` stops a path like `a*b.txt` or `:colon.txt` from
-/// being read as a glob or as pathspec magic, which would either stage a file
-/// the plan never assigned or fail outright. `--force` is safe here because
-/// every path came from a save the user already made: one force-added past an
-/// ignore rule must still be able to land.
-pub(crate) fn stage_paths(paths: &[String]) -> Result<()> {
-    let mut pathspecs = String::with_capacity(paths.iter().map(|path| path.len() + 1).sum());
-    for path in paths {
-        pathspecs.push_str(path);
-        pathspecs.push('\0');
-    }
+/// A path the next commit will change.
+pub(crate) struct StagedPath {
+    /// Exactly as Git holds it, which need not be UTF-8.
+    pub(crate) path: Vec<u8>,
+    /// Not in `HEAD`.
+    pub(crate) added: bool,
+    /// Newly added as a pointer to another repository's commit. The commit
+    /// records which commit that repository is on and none of its files.
+    pub(crate) new_gitlink: bool,
+}
 
-    execute_git_with(
-        &[
-            "--literal-pathspecs",
-            "add",
-            "--force",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ],
-        &[],
-        Some(&pathspecs),
-    )
-    .map(|_| ())
+/// Everything staged, submodule pointers included whatever the user's diff
+/// configuration hides.
+pub(crate) fn staged_paths() -> Result<Vec<StagedPath>> {
+    let staged = execute_git_bytes(&[
+        "diff",
+        "--cached",
+        "--raw",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+    ])?;
+    let mut paths = Vec::new();
+    let mut rest = staged.as_slice();
+    while let Some(record) = RawRecord::first(rest)? {
+        let mut fields = record.change.split(|&byte| byte == b' ');
+        let new_mode = fields.nth(1);
+        let status = fields.nth(2);
+        let added = status == Some(b"A");
+        paths.push(StagedPath {
+            path: record.path.to_vec(),
+            added,
+            new_gitlink: added && new_mode == Some(b"160000"),
+        });
+        rest = record.rest;
+    }
+    Ok(paths)
+}
+
+/// One `:<change>\0<path>\0` record of a `--raw -z` diff.
+struct RawRecord<'a> {
+    /// `<old mode> <new mode> <old id> <new id> <status>`
+    change: &'a [u8],
+    path: &'a [u8],
+    /// What follows the record: the next one, or whatever ends the list.
+    rest: &'a [u8],
+}
+
+impl<'a> RawRecord<'a> {
+    /// The record `output` starts with, or `None` once the records have ended.
+    fn first(output: &'a [u8]) -> Result<Option<Self>> {
+        let Some(record) = output.strip_prefix(b":") else {
+            return Ok(None);
+        };
+        let mut fields = record.splitn(3, |&byte| byte == 0);
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(change), Some(path), Some(rest)) => Ok(Some(Self { change, path, rest })),
+            _ => anyhow::bail!(
+                "Unexpected diff record {:?}",
+                elided(&String::from_utf8_lossy(record))
+            ),
+        }
+    }
 }
 
 /// The empty tree, written to the object store so plumbing can read it.
@@ -664,7 +958,7 @@ pub(crate) fn empty_tree() -> Result<String> {
     Ok(execute_git_with(
         &["hash-object", "-w", "-t", "tree", "--stdin"],
         &[],
-        Some(""),
+        Some(b""),
     )?
     .trim()
     .to_string())
@@ -689,7 +983,7 @@ impl KiteBase {
 /// applied to one and not the other. With rename detection on, `--name-only`
 /// reports a rename as the new path alone, and landing would stage that
 /// addition while leaving the old file sitting in the landed tree.
-fn diff_between(from: &str, to: &str, format: &[&str]) -> Result<String> {
+fn diff_between(from: &str, to: &str, format: &[&str]) -> Result<Vec<u8>> {
     // core.quotepath=false keeps non-ASCII paths readable in the patch; `-z`
     // makes it moot for the path list.
     let mut args = vec![
@@ -704,7 +998,20 @@ fn diff_between(from: &str, to: &str, format: &[&str]) -> Result<String> {
     args.extend(format);
     args.extend([from, to, "--"]);
 
-    execute_git(&args)
+    execute_git_bytes(&args)
+}
+
+/// A path from a diff, exactly as git wrote it. Paths are `String`s all the
+/// way to the JSON the model reads, so a name that is not UTF-8 cannot be
+/// carried: decoded lossily it would name a file that does not exist, and the
+/// land would fail on it only after its plan was accepted.
+fn exact_path(path: &[u8]) -> Result<String> {
+    String::from_utf8(path.to_vec()).map_err(|_| {
+        anyhow::anyhow!(
+            "`{}` has a name that is not valid UTF-8, which Kite cannot land. If these saves added it, rename it, save, and land with the default granularity. Otherwise commit this work with Git itself.",
+            String::from_utf8_lossy(path)
+        )
+    })
 }
 
 /// What a set of saves changed: the exact paths, and the diff explaining them.
@@ -735,21 +1042,17 @@ pub(crate) fn changes_between(from: &str, to: &str) -> Result<(Vec<String>, Stri
             "--dst-prefix=b/",
         ],
     )?;
-    // Each record is `:<modes, ids, status>\0<path>\0`; an empty field then
-    // separates them from the patch.
+    // An empty field separates the records from the patch.
     let mut paths = Vec::new();
-    let mut rest = output.as_str();
-    while let Some(record) = rest.strip_prefix(':') {
-        let (path, after) = record
-            .split_once('\0')
-            .and_then(|(_, after_meta)| after_meta.split_once('\0'))
-            .with_context(|| format!("Unexpected diff record {:?}", elided(record)))?;
-        paths.push(path.to_string());
-        rest = after;
+    let mut rest = output.as_slice();
+    while let Some(record) = RawRecord::first(rest)? {
+        paths.push(exact_path(record.path)?);
+        rest = record.rest;
     }
-    let patch_start = output.len() - rest.strip_prefix('\0').unwrap_or(rest).len();
+    let patch_start = output.len() - rest.strip_prefix(b"\0").unwrap_or(rest).len();
     output.drain(..patch_start);
-    Ok((paths, output))
+    // File contents are often not UTF-8, and the model only reads them.
+    Ok((paths, String::from_utf8_lossy_owned(output)))
 }
 
 fn elided(text: &str) -> &str {
@@ -758,11 +1061,11 @@ fn elided(text: &str) -> &str {
 
 /// The exact paths that differ between two commits or trees.
 pub(crate) fn changed_paths(from: &str, to: &str) -> Result<Vec<String>> {
-    Ok(diff_between(from, to, &["--name-only", "-z"])?
-        .split('\0')
+    diff_between(from, to, &["--name-only", "-z"])?
+        .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
-        .map(str::to_string)
-        .collect())
+        .map(exact_path)
+        .collect()
 }
 
 /// One `[kite] save` commit, with enough about its size to plan around.
@@ -873,19 +1176,41 @@ pub(crate) fn kite_save_stack() -> Result<Option<SaveStack>> {
     save_stack_in_pages(FIRST_LOG_PAGE_SIZE)
 }
 
-/// Each page resumes from the last commit already read and is twice the size
+/// Fails when `commit` only looks like the first commit of its history: a
+/// shallow clone hides the parents of its oldest commits, so `git log` ends
+/// there and `<commit>~1` does not resolve, exactly as at a root. Treating
+/// that edge as a root would rewrite or unmake history Kite cannot see. The
+/// commit object still names its parents, and that is exact where "is this
+/// repository shallow" is not: an orphan branch in a shallow clone has a real
+/// root.
+pub(crate) fn ensure_root_commit(commit: &str) -> Result<()> {
+    let object = execute_git(&["cat-file", "commit", commit])?;
+    // Headers end at the first blank line; the message below is free text.
+    if object
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.starts_with("parent "))
+    {
+        anyhow::bail!(
+            "The saves here run past the edge of this shallow clone, so Kite cannot see the commit they start from. Run `git fetch --unshallow`, then try again."
+        );
+    }
+    Ok(())
+}
+
+/// Each page resumes from the oldest save already read and is twice the size
 /// of the one before. Restarting every page at `HEAD` with `--skip` would
 /// re-walk all the saves above it, which grows with the square of a tall stack
 /// and costs a process per hundred saves.
 fn save_stack_in_pages(first_page_size: usize) -> Result<Option<SaveStack>> {
     let mut count = 0;
     let mut page_size = first_page_size;
-    let mut last_read: Option<String> = None;
+    let mut oldest_save: Option<String> = None;
 
     loop {
         let max = page_size.to_string();
         let mut args = vec!["log", "--first-parent", "--format=%H %s", "-n", &max];
-        if let Some(hash) = &last_read {
+        if let Some(hash) = &oldest_save {
             args.extend(["--skip", "1", hash]);
         }
         args.push("--");
@@ -893,7 +1218,7 @@ fn save_stack_in_pages(first_page_size: usize) -> Result<Option<SaveStack>> {
             Ok(output) => output,
             // Only an unborn branch means there are no saves; other failures
             // must not read as an empty stack.
-            Err(_) if last_read.is_none() && !has_head_commit() => return Ok(None),
+            Err(_) if oldest_save.is_none() && !has_head_commit() => return Ok(None),
             Err(error) => return Err(error),
         };
 
@@ -918,21 +1243,25 @@ fn save_stack_in_pages(first_page_size: usize) -> Result<Option<SaveStack>> {
             }
         }
 
-        if page_lines < page_size {
-            break; // reached the root commit
+        // Kept across pages: the page that finds the log has run out can be
+        // an empty one.
+        if let Some(hash) = last_hash {
+            oldest_save = Some(hash.to_string());
         }
-        last_read = last_hash.map(str::to_string);
+        if page_lines < page_size {
+            break; // the log ran out
+        }
         page_size *= 2;
     }
 
-    if count > 0 {
-        Ok(Some(SaveStack {
-            base: KiteBase::Root,
-            count,
-        }))
-    } else {
-        Ok(None)
-    }
+    let Some(oldest_save) = oldest_save else {
+        return Ok(None);
+    };
+    ensure_root_commit(&oldest_save)?;
+    Ok(Some(SaveStack {
+        base: KiteBase::Root,
+        count,
+    }))
 }
 
 #[cfg(test)]
@@ -969,18 +1298,132 @@ mod tests {
         assert!(!rendered.contains("left in place"));
     }
 
+    /// The path a rename came from is its own field, and one that looks
+    /// like an entry must not be taken for a conflict or a staged change.
     #[test]
-    fn has_staged_changes_detects_index_entries() {
-        assert!(has_staged_changes("M  src/main.rs\n"));
-        assert!(has_staged_changes("A  new.rs\n"));
-        assert!(has_staged_changes("MM src/main.rs\n"));
+    fn status_entries_skip_the_path_a_rename_came_from() {
+        let status = b" M edited.rs\0R  new.rs\0UU old.rs\0 R moved.rs\0M  was.rs\0?? scratch.rs\0";
+        let entries = status_entries(status);
+
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path).collect();
+        assert_eq!(
+            paths,
+            [&b"edited.rs"[..], b"new.rs", b"moved.rs", b"scratch.rs"]
+        );
+        assert!(!entries.iter().any(StatusEntry::is_unmerged));
+        let staged: Vec<_> = entries.iter().map(StatusEntry::is_staged).collect();
+        assert_eq!(staged, [false, true, false, false]);
     }
 
     #[test]
-    fn has_staged_changes_ignores_only_unstaged_and_untracked_entries() {
-        assert!(!has_staged_changes(" M src/main.rs\n"));
-        assert!(!has_staged_changes("?? scratch.txt\n"));
-        assert!(!has_staged_changes(" M src/main.rs\n?? scratch.txt\n"));
+    fn status_entries_tell_marks_conflicts_and_staged_changes_apart() {
+        let codes = |status: &[u8]| {
+            let entry = &status_entries(status)[0];
+            (
+                entry.is_staged(),
+                entry.is_unmerged(),
+                entry.is_intent_to_add(),
+            )
+        };
+        assert_eq!(codes(b" A marked.rs\0"), (false, false, true));
+        assert_eq!(codes(b" R moved.rs\0old.rs\0"), (false, false, true));
+        assert_eq!(codes(b" D gone.rs\0"), (false, false, false));
+        assert_eq!(codes(b"A  added.rs\0"), (true, false, false));
+        assert_eq!(codes(b"MM both.rs\0"), (true, false, false));
+        assert_eq!(codes(b"?? scratch.rs\0"), (false, false, false));
+        assert_eq!(codes(b"AA theirs.rs\0"), (true, true, false));
+        assert_eq!(codes(b"DU ours.rs\0"), (true, true, false));
+    }
+
+    #[test]
+    fn unstaging_without_the_staged_list_leaves_no_file_marked() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        std::fs::write(repo.path.join("marked.txt"), "marked\n").unwrap();
+        std::fs::write(repo.path.join("loose.txt"), "loose\n").unwrap();
+        git(&repo.path, &["add", "-N", "marked.txt"]);
+        git(&repo.path, &["add", "-A"]);
+
+        let marked = HashSet::from([b"marked.txt".as_slice()]);
+        with_repo_cwd(&repo.path, || unstage_keeping_marks(&marked, None)).unwrap();
+
+        assert_eq!(
+            git(&repo.path, &["status", "--porcelain"]),
+            "?? loose.txt\n?? marked.txt\n"
+        );
+    }
+
+    /// A land skips its check for files a stash took out of a sparse checkout
+    /// on a "no", so a "no" where Git does leave files out would let it stage
+    /// them as deleted.
+    #[test]
+    fn a_sparse_checkout_may_apply_only_in_the_worktree_that_set_one() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let linked = TempDir::new("kite-linked-sparse");
+        let checkout = linked.path.join("checkout");
+        git(
+            &repo.path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let may_apply = |from: &std::path::Path| with_repo_cwd(from, sparse_checkout_may_apply);
+        assert!(!may_apply(&repo.path));
+        assert!(!may_apply(&checkout));
+
+        git(&checkout, &["sparse-checkout", "set", "--cone", "kept"]);
+        assert!(may_apply(&checkout));
+        assert!(!may_apply(&repo.path));
+
+        git(
+            &repo.path,
+            &["sparse-checkout", "set", "--no-cone", "/kept/"],
+        );
+        assert!(may_apply(&repo.path));
+    }
+
+    /// The legacy marker lookup skips Git on a "no", so a "no" for a file
+    /// that holds a key would hide an unfinished land.
+    #[test]
+    fn local_config_may_hold_a_section_once_its_header_is_written() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let may_hold =
+            |from: &std::path::Path| with_repo_cwd(from, || local_config_may_hold("kite"));
+        assert!(!may_hold(&repo.path));
+
+        // However the header is spelled, Git reads the key the same way.
+        let config = repo.path.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("  [KITE \"preland\"]\n\tbranch = main\n");
+        std::fs::write(&config, text).unwrap();
+        assert_eq!(
+            git(&repo.path, &["config", "--local", "kite.preland.branch"]),
+            "main\n"
+        );
+
+        // One file for the whole repository, wherever it is asked from.
+        std::fs::create_dir_all(repo.path.join("deep/er")).unwrap();
+        let linked = TempDir::new("kite-linked-config");
+        let checkout = linked.path.join("checkout");
+        git(
+            &repo.path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        for from in [&repo.path, &repo.path.join("deep/er"), &checkout] {
+            assert!(may_hold(from), "{}", from.display());
+        }
     }
 
     #[test]
@@ -1101,6 +1544,58 @@ mod tests {
         assert!(diff.contains("diff --git a/tracked.txt b/tracked.txt"));
     }
 
+    /// Paths are `String`s all the way to the JSON the model reads, so a name
+    /// that is not UTF-8 cannot be staged exactly. Decoded lossily it names a
+    /// file that does not exist, and the land fails after its plan with advice
+    /// that cannot help.
+    #[test]
+    fn changed_paths_that_are_not_utf8_are_refused_by_name() {
+        use std::io::Write;
+
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let base = git(&repo.path, &["rev-parse", "HEAD"]);
+        let blob = git(&repo.path, &["rev-parse", "HEAD:tracked.txt"]);
+        // Written straight into the index, then committed without a checkout:
+        // some filesystems refuse to hold such a name at all.
+        let mut entry = format!("100644 {}\t", blob.trim()).into_bytes();
+        entry.extend(b"caf\xe9.txt\0");
+        let mut update_index = Command::new("git")
+            .args(["update-index", "-z", "--index-info"])
+            .current_dir(&repo.path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        update_index
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&entry)
+            .unwrap();
+        assert!(update_index.wait().unwrap().success());
+        let tree = git(&repo.path, &["write-tree"]);
+        let save = git(
+            &repo.path,
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                base.trim(),
+                "-m",
+                "[kite] save 12:00:00",
+            ],
+        );
+
+        for error in [
+            with_repo_cwd(&repo.path, || changes_between(base.trim(), save.trim())).err(),
+            with_repo_cwd(&repo.path, || changed_paths(base.trim(), save.trim())).err(),
+        ] {
+            let rendered = format!("{:#}", error.expect("the path cannot be carried exactly"));
+            assert!(rendered.contains("not valid UTF-8"), "{rendered}");
+            assert!(rendered.contains("caf\u{fffd}.txt"), "{rendered}");
+        }
+    }
+
     #[test]
     fn saved_changes_includes_every_file_across_an_initial_save_stack() {
         let _lock = acquire_cwd_lock();
@@ -1198,10 +1693,47 @@ mod tests {
                 "https://example.com/acme/repo.git",
             ],
         );
+        // A partial clone is listed as `url (fetch) [blob:none]`.
+        git(&repo.path, &["config", "remote.parent.promisor", "true"]);
+        git(
+            &repo.path,
+            &["config", "remote.parent.partialclonefilter", "blob:none"],
+        );
         assert_eq!(
             with_repo_cwd(&repo.path, configured_base_remote).unwrap(),
             Some("parent".to_string())
         );
+    }
+
+    /// Stderr ends up in CI logs and agent transcripts, and a token can sit in
+    /// either half of a URL's credentials.
+    #[test]
+    fn the_suggested_remote_url_leaves_out_credentials() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        git(
+            &repo.path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://alice:token@example.com/me/repo.git",
+            ],
+        );
+        git(
+            &repo.path,
+            &["config", "remote.origin.gh-resolved", "Acme/Repo"],
+        );
+
+        let error = with_repo_cwd(&repo.path, configured_base_remote)
+            .expect_err("a chosen repository without a remote cannot be fetched");
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("git remote add upstream https://example.com/Acme/Repo"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("token"), "{rendered}");
     }
 
     #[test]
@@ -1351,6 +1883,50 @@ mod tests {
 
         assert_eq!(stack.count, 2);
         assert_eq!(stack.base, KiteBase::Commit(base_sha.trim().to_string()));
+    }
+
+    /// `log.showSignature` prints a verification line ahead of every signed
+    /// commit, even under `--format`. Read as a commit, it hides the saves.
+    #[test]
+    #[cfg(unix)]
+    fn signed_saves_are_found_when_the_log_shows_signatures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let base = git(&repo.path, &["rev-parse", "HEAD"]);
+        // Stands in for gpg: signs and verifies anything, with no keyring.
+        let gpg = repo.path.join(".git/fake-gpg");
+        std::fs::write(
+            &gpg,
+            r#"#!/bin/sh
+case "$*" in
+  *--verify*) echo "fake-gpg: Good signature" >&2; echo "[GNUPG:] GOODSIG 0000000000000000 Kite Test" ;;
+  *) cat >/dev/null; echo "[GNUPG:] SIG_CREATED D" >&2; printf -- '-----BEGIN PGP SIGNATURE-----\n\nZmFrZQ==\n-----END PGP SIGNATURE-----\n' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &repo.path,
+            &["config", "gpg.program", gpg.to_str().unwrap()],
+        );
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        git(&repo.path, &["config", "log.showSignature", "true"]);
+        write_file(&repo.path, "tracked.txt", "signed work\n");
+        git(&repo.path, &["commit", "-qam", "[kite] save 12:00:00"]);
+        assert!(
+            git(&repo.path, &["log", "-1", "--format=%H"]).starts_with("fake-gpg"),
+            "the stand-in should put a signature line in the user's own log"
+        );
+
+        let stack = with_repo_cwd(&repo.path, kite_save_stack)
+            .expect("stack should resolve")
+            .expect("the signed save should be found");
+
+        assert_eq!(stack.count, 1);
+        assert_eq!(stack.base, KiteBase::Commit(base.trim().to_string()));
     }
 
     #[test]

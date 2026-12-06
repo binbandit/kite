@@ -103,8 +103,9 @@ jobs:
                 continue;
               }
 
-              const latest = reviews.at(-1);
-              // Thread replies can create empty reviews. Keep the latest actual summary too.
+              // Thread replies create empty reviews. They carry no verdict and are not a
+              // summary, so look past them for both.
+              const latest = reviews.findLast(review => review.state !== 'COMMENTED' || review.body?.trim()) ?? reviews.at(-1);
               const latestSummary = reviews.findLast(review => review.body?.trim());
               const approvedHead = latest.state === 'APPROVED' && latest.commit?.oid === threads.head;
               function hasOnlySupersededSummary(review) {
@@ -115,7 +116,9 @@ jobs:
                 // Unknown formats and any extra feedback stay visible until approval.
                 const parts = body.split('<!-- PULLFROG_DIVIDER_DO_NOT_REMOVE_PLZ -->');
                 if (parts.length !== 2) return false;
-                const summary = parts[0].match(/^([\s\S]*?)<!--\s*Pullfrog review metadata\.[\s\S]*?-->(\s*)$/);
+                // The metadata comment ends at its first `-->`, so a finding that itself
+                // ends in an HTML comment cannot pass as part of it.
+                const summary = parts[0].match(/^([\s\S]*?)<!--\s*Pullfrog review metadata\.(?:(?!-->)[\s\S])*-->\s*$/);
                 if (!summary) return false;
                 // Accept only the observed preamble: callout, scope sentence, titled bullets.
                 // Extra paragraphs or sections (even without headings) can contain findings.
@@ -128,7 +131,7 @@ jobs:
                 return /^> \[!(?:IMPORTANT|CAUTION)\]/.test(summary[1]) && withThreads.has(review.id);
               }
               for (const review of reviews.slice(0, -1)) {
-                if (review.id === latestSummary?.id || review.isMinimized || unresolved.has(review.id)) continue;
+                if (review.id === latest.id || review.id === latestSummary?.id || review.isMinimized || unresolved.has(review.id)) continue;
                 if (review.state !== 'APPROVED' && !approvedHead &&
                     (review.state !== 'COMMENTED' || !hasOnlySupersededSummary(review))) continue;
                 if (!review.viewerCanMinimize) throw new Error(`Cannot minimize review ${review.id}`);

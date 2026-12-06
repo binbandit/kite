@@ -44,11 +44,24 @@ def git(*args):
 
 def has_rust_changes(previous, source_sha):
     # Compare trees, rather than commits, so reverted changes do not release.
-    # An empty tree also handles the first release without a previous tag.
-    baseline = previous or subprocess.check_output(
+    # The previous release was built from its release commit's parent: the
+    # release commit itself adds the version bump, which always differs. An
+    # empty tree handles the first release without a previous tag.
+    baseline = f"{previous}^" if previous else subprocess.check_output(
         ["git", "hash-object", "-t", "tree", "--stdin"], input="", text=True,
     ).strip()
     return bool(git("diff", "--name-only", "--no-renames", baseline, source_sha, "--", *RUST_PATHS))
+
+
+def previous_changelog(previous):
+    # Release commits never reach the default branch, so its copy stops at the
+    # last release that did. The previous release's tree has every section.
+    if previous:
+        tagged = subprocess.run(["git", "show", f"{previous}:CHANGELOG.md"], text=True, capture_output=True)
+        if tagged.returncode == 0:
+            return tagged.stdout
+    changelog = Path("CHANGELOG.md")
+    return changelog.read_text() if changelog.exists() else "# Changelog\n"
 
 
 def release_notes(range_spec, repo_url):
@@ -105,8 +118,17 @@ def main():
     if tag_exists:
         git("checkout", "--detach", f"refs/tags/{tag}")
     source_sha = git("rev-parse", "HEAD")
-    previous_tags = git("tag", "--merged", source_sha, "--list", CALENDAR_TAG, "--sort=-version:refname")
-    previous = next((value for value in previous_tags.splitlines() if value < tag), None)
+    # A release commit is reachable only through its tag, so no branch's
+    # history lists the earlier releases: look at every calendar tag. Only
+    # tags on this workflow's release commits count. One made by hand on main
+    # neither sits on top of released source nor holds the whole changelog.
+    release_tags = git(
+        "for-each-ref", "--sort=-refname", "--format=%(refname:short)%09%(subject)", f"refs/tags/{CALENDAR_TAG}",
+    )
+    previous = next((
+        name for name, _, subject in (line.partition("\t") for line in release_tags.splitlines())
+        if name < tag and subject.startswith(f"chore(release): {name}")
+    ), None)
     if not tag_exists and not has_rust_changes(previous, source_sha):
         output.write_text("should_release=false\n")
         print("No Rust source or build input changes since the previous release.")
@@ -128,10 +150,8 @@ def main():
         if count != 1:
             raise SystemExit("Failed to update [package] version in Cargo.toml")
         manifest.write_text(updated)
-        changelog = Path("CHANGELOG.md")
-        existing = changelog.read_text() if changelog.exists() else "# Changelog\n"
-        remainder = existing.removeprefix("# Changelog").lstrip("\n")
-        changelog.write_text(f"# Changelog\n\n## {tag}\n\n{notes}\n\n{remainder}".rstrip() + "\n")
+        remainder = previous_changelog(previous).removeprefix("# Changelog").lstrip("\n")
+        Path("CHANGELOG.md").write_text(f"# Changelog\n\n## {tag}\n\n{notes}\n\n{remainder}".rstrip() + "\n")
         # Cargo updates this package's version while retaining locked dependency
         # versions. generate-lockfile would unnecessarily upgrade dependencies.
         subprocess.run(["cargo", "check"], check=True)

@@ -223,7 +223,7 @@ fn reasoning_effort() -> String {
         .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_string())
 }
 
-/// The strict, server-enforced schema request — correct wherever it is honored.
+/// The strict, server-enforced schema request - correct wherever it is honored.
 fn strict_schema_body(model: &str, request: &Request) -> serde_json::Value {
     serde_json::json!({
         "model": model,
@@ -259,6 +259,7 @@ async fn send_responses(
     body: serde_json::Value,
 ) -> std::result::Result<String, AiError> {
     let responses_url = &config.responses_url;
+    let endpoint = endpoint_name(responses_url);
     let mut http_request = client
         .post(responses_url)
         .timeout(config.timeout)
@@ -273,10 +274,7 @@ async fn send_responses(
     // Timeouts, connection resets and DNS blips are all worth another go.
     let response = http_request.send().await.map_err(|error| {
         AiError::new(
-            format!(
-                "Could not reach {responses_url}: {}",
-                transport_cause(error)
-            ),
+            format!("Could not reach {endpoint}: {}", transport_cause(error)),
             true,
         )
     })?;
@@ -299,7 +297,7 @@ async fn send_responses(
     let body = response.text().await.map_err(|error| {
         AiError::new(
             format!(
-                "Could not read the reply from {responses_url}: {}",
+                "Could not read the reply from {endpoint}: {}",
                 transport_cause(error)
             ),
             true,
@@ -309,7 +307,7 @@ async fn send_responses(
     let json: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
         AiError::new(
             format!(
-                "{responses_url} returned a non-JSON reply ({error}): {}",
+                "{endpoint} returned a non-JSON reply ({error}): {}",
                 elide(&body, MAX_ERROR_BODY_CHARS)
             ),
             true,
@@ -317,6 +315,18 @@ async fn send_responses(
     })?;
 
     extract_openai_output_text(&json)
+}
+
+/// The endpoint as messages name it. A URL can carry a gateway's username and
+/// password, and messages end up in CI logs and agent transcripts. One that
+/// cannot be parsed is not echoed, since its credentials cannot be told apart.
+fn endpoint_name(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "the configured AI endpoint".to_string();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
 }
 
 /// The whole cause chain: reqwest's own message names only the URL, not the
@@ -439,27 +449,43 @@ impl OpenAiConfig {
             "OPENAI_BASE_URL",
         ])
         .unwrap_or_else(|| DEFAULT_OPENAI_URL.to_string());
+        let responses_url = format!("{}/responses", normalize_openai_base_url(&base_url));
 
         let model = first_non_empty_env(&["KITE_OPENAI_MODEL", "OPENAI_MODEL"])
             .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
 
-        let api_key = first_non_empty_env(&[
-            "KITE_OPENAI_API_KEY",
-            "OPENAI_API_KEY",
-            "KITE_API_KEY",
-            "OPENAI_KEY",
-            "AI_GATEWAY_API_KEY",
-        ])
-        .context(
-            "No OpenAI API key found in KITE_OPENAI_API_KEY, OPENAI_API_KEY, KITE_API_KEY, OPENAI_KEY, or AI_GATEWAY_API_KEY",
+        let api_key = first_non_empty_env(api_key_names(&responses_url)).context(
+            "No OpenAI API key found in KITE_OPENAI_API_KEY, OPENAI_API_KEY, KITE_API_KEY, or OPENAI_KEY. AI_GATEWAY_API_KEY is only used together with a base URL other than OpenAI's, such as KITE_OPENAI_URL",
         )?;
 
         Ok(Self {
-            responses_url: format!("{}/responses", normalize_openai_base_url(&base_url)),
+            responses_url,
             model,
             api_key,
             timeout: env_duration_secs("KITE_OPENAI_TIMEOUT_SECS", DEFAULT_OPENAI_TIMEOUT_SECS)?,
         })
+    }
+}
+
+/// Where Kite looks for the API key, in order. A gateway's key is meant for
+/// that gateway, so it is never offered to OpenAI, on any of its hosts, even
+/// when a base URL names one.
+fn api_key_names(responses_url: &str) -> &'static [&'static str] {
+    const NAMES: &[&str] = &[
+        "KITE_OPENAI_API_KEY",
+        "OPENAI_API_KEY",
+        "KITE_API_KEY",
+        "OPENAI_KEY",
+        "AI_GATEWAY_API_KEY",
+    ];
+    let openai = reqwest::Url::parse(responses_url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host == "openai.com" || host.ends_with(".openai.com"))
+    });
+    if openai {
+        &NAMES[..NAMES.len() - 1]
+    } else {
+        NAMES
     }
 }
 
@@ -477,7 +503,9 @@ fn normalize_openai_base_url(base_url: &str) -> String {
 }
 
 /// Pulls the reply text out of a Responses API payload, tolerating structured
-/// output items, plain text items, and chat-completions-shaped proxies.
+/// output items, plain text items, and chat-completions-shaped proxies. Only
+/// message items hold the answer: a reasoning item can carry text as well,
+/// and that is the model thinking, often in brackets and braces of its own.
 fn extract_openai_output_text(json: &serde_json::Value) -> std::result::Result<String, AiError> {
     if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
         let detail = error.get("message").and_then(|value| value.as_str());
@@ -521,6 +549,11 @@ fn extract_openai_output_text(json: &serde_json::Value) -> std::result::Result<S
         .into_iter()
         .flatten()
     {
+        // Proxies that leave an item untyped still have it read.
+        let kind = item.get("type").and_then(|kind| kind.as_str());
+        if kind.is_some_and(|kind| kind != "message") {
+            continue;
+        }
         for content in item
             .get("content")
             .and_then(|v| v.as_array())
@@ -586,6 +619,15 @@ fn parse_positive(raw: &str) -> Result<u64> {
         anyhow::bail!("the value must be greater than zero");
     }
     Ok(value)
+}
+
+/// Model text reaches the terminal, Git and GitHub. A control character can
+/// redraw the preview so it no longer shows what is written, and a NUL cannot
+/// be passed to a command at all, so only newlines and tabs are kept.
+pub(crate) fn without_control_characters(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect()
 }
 
 /// Extracts the first balanced JSON value delimited by `open`/`close` from
@@ -656,22 +698,27 @@ mod tests {
         result
     }
 
-    /// reqwest's own message names only the URL, which leaves a user unable
-    /// to tell a refused connection from a timeout or a DNS failure.
-    #[test]
-    fn an_unreachable_endpoint_says_why() {
+    /// The failure from an endpoint on port 1, where nothing listens.
+    fn unreachable(responses_url: &str) -> AiError {
         let config = OpenAiConfig {
-            responses_url: "http://127.0.0.1:1/v1/responses".to_string(),
+            responses_url: responses_url.to_string(),
             model: "test-model".to_string(),
             api_key: "test-key".to_string(),
             timeout: Duration::from_secs(5),
         };
-        let error = tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(send_responses(http_client().unwrap(), &config, json!({})))
-            .expect_err("nothing listens on port 1");
+            .expect_err("nothing listens on port 1")
+    }
+
+    /// reqwest's own message names only the URL, which leaves a user unable
+    /// to tell a refused connection from a timeout or a DNS failure.
+    #[test]
+    fn an_unreachable_endpoint_says_why() {
+        let error = unreachable("http://127.0.0.1:1/v1/responses");
 
         assert!(
             error.message.to_ascii_lowercase().contains("refused"),
@@ -679,6 +726,55 @@ mod tests {
             error.message
         );
         assert!(error.retryable);
+    }
+
+    /// A basic-auth gateway is configured with its credentials in the URL.
+    #[test]
+    fn credentials_in_the_endpoint_url_stay_out_of_messages() {
+        let error = unreachable("http://gateway:hunter2@127.0.0.1:1/v1/responses");
+
+        assert!(
+            error.message.contains("http://127.0.0.1:1/v1/responses"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("hunter2"), "{}", error.message);
+        // The port is out of range, so this one cannot be taken apart.
+        assert!(!endpoint_name("http://gateway:hunter2@127.0.0.1:99999").contains("hunter2"));
+    }
+
+    #[test]
+    fn a_gateway_key_is_not_offered_to_the_default_endpoint() {
+        let openai = api_key_names("https://api.openai.com/v1/responses");
+        let gateway = api_key_names("https://gateway.example/v1/responses");
+        assert!(!openai.contains(&"AI_GATEWAY_API_KEY"));
+        assert_eq!(gateway.last(), Some(&"AI_GATEWAY_API_KEY"));
+        // Everything else is looked up the same way for either endpoint.
+        assert_eq!(openai, &gateway[..4]);
+        // OpenAI's regional hosts are OpenAI too.
+        assert_eq!(
+            api_key_names("https://eu.api.openai.com/v1/responses"),
+            openai
+        );
+    }
+
+    /// vLLM and other servers for open reasoning models send the thinking as
+    /// a `reasoning` item with text content, ahead of the message.
+    #[test]
+    fn reasoning_items_are_not_part_of_the_reply() {
+        let answer = r#"{"title":"feat: final answer","body":"The real body."}"#;
+        let payload = json!({
+            "status": "completed",
+            "output": [
+                { "type": "reasoning", "summary": [], "content": [{
+                    "type": "reasoning_text",
+                    "text": "A first idea would be {\"title\":\"draft\",\"body\":\"not the answer\"} [too vague]. "
+                }] },
+                { "type": "message", "content": [{ "type": "output_text", "text": answer }] }
+            ]
+        });
+
+        assert_eq!(extract_openai_output_text(&payload).unwrap(), answer);
     }
 
     #[test]

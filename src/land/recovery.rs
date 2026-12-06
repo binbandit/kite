@@ -4,13 +4,14 @@ use super::publish::remote_moved;
 use super::replay::remove_abandoned_checkout;
 use super::{stash, state::*};
 use crate::git::{
-    DETACHED_TARGET, Head, check_ref, current_worktree_key, ensure_no_git_operation, execute_git,
-    has_head_commit, has_remote, head_position, head_symbolic_ref, is_ancestor, is_save_subject,
-    short_sha,
+    DETACHED_TARGET, Head, check_ref, current_worktree_key, ensure_no_git_operation,
+    ensure_root_commit, execute_git, has_head_commit, has_remote, head_position, head_symbolic_ref,
+    is_ancestor, is_save_subject, origin_branch_tip, short_sha,
 };
-use crate::ui::{Spinner, confirm, flatten_error, pluralize};
+use crate::ui::{Spinner, confirm, flatten_error, pluralize, say, visible};
 use anyhow::{Context, Result};
 use colored::*;
+use std::path::Path;
 
 /// Reverses the most recent thing Kite did on this branch.
 ///
@@ -44,7 +45,7 @@ pub(crate) fn undo() -> Result<()> {
     }
 
     if !has_head_commit() {
-        println!("{} Nothing to undo - no commits yet", "·".yellow());
+        say!("{} Nothing to undo - no commits yet", "·".yellow());
         return Ok(());
     }
 
@@ -58,15 +59,19 @@ pub(crate) fn undo() -> Result<()> {
 
 /// Uncommits the quicksave on top of history, putting its changes back in the
 /// working tree. A *mixed* reset, so the result is the state the user was in
-/// before they ran `kt` — and it never touches the working tree, so edits made
+/// before they ran `kt` - and it never touches the working tree, so edits made
 /// since the save survive and nothing has to be clean first.
 pub(super) fn undo_last_save(subject: &str) -> Result<()> {
     match check_ref("HEAD~1") {
         Some(parent) => execute_git(&["reset", "--mixed", &parent]).map(|_| ())?,
         None => {
-            // The save is the repository's very first commit: there is no
-            // parent to reset onto. Empty the index and make the branch unborn;
-            // leave working files alone, just like an ordinary mixed reset.
+            // No parent to reset onto. That is the repository's very first
+            // commit only when the save really has none; at the edge of a
+            // shallow clone, unmaking it would cut the branch off from its
+            // history and leave every file in the repository untracked.
+            ensure_root_commit("HEAD")?;
+            // Empty the index and make the branch unborn; leave working files
+            // alone, just like an ordinary mixed reset.
             match head_position()? {
                 Head::Branch(branch) => {
                     let saved_head = execute_git(&["rev-parse", "HEAD"])?;
@@ -89,10 +94,10 @@ pub(super) fn undo_last_save(subject: &str) -> Result<()> {
         }
     }
 
-    println!(
+    say!(
         "{} Undid {} {}",
         "✓".green(),
-        subject.bold(),
+        visible(subject).bold(),
         "- your changes are back in the working tree".dimmed()
     );
     Ok(())
@@ -121,9 +126,9 @@ pub(super) fn recover_interrupted_land() -> Result<bool> {
         _ => return Ok(false),
     };
     let land = &transaction.landing;
-    if land.owner != current_worktree_key()? {
+    if !owns_landing(land)? {
         anyhow::bail!(
-            "An interrupted `kt land` belongs to another worktree ({}). Run `kt undo` there; this worktree was not changed.",
+            "A `kt land` is running or was interrupted in another worktree ({}). Let it finish, or run `kt undo` there if it was interrupted; this worktree was not changed.",
             land.owner
         );
     }
@@ -141,7 +146,7 @@ pub(super) fn recover_interrupted_land() -> Result<bool> {
     )?;
     let recovered_position = head_position().unwrap_or(restore_target);
 
-    println!(
+    say!(
         "{} Recovered interrupted land - back on {} with every save intact",
         "✓".green(),
         recovered_position.describe()
@@ -153,7 +158,7 @@ pub(super) fn undo_last_land() -> Result<()> {
     let state = pre_land_state();
     let (transaction, target) = match state {
         PreLandState::Empty { .. } => {
-            println!(
+            say!(
                 "{} {}",
                 "·".yellow(),
                 "Nothing to undo - no quicksave on top and no land recorded".dimmed()
@@ -192,7 +197,7 @@ pub(super) fn undo_last_land() -> Result<()> {
 
     restore_completed_land(&transaction)?;
     finish_completed_undo(&transaction)?;
-    println!("{} Restored pre-land saves", "✓".green());
+    say!("{} Restored pre-land saves", "✓".green());
 
     // A detached land was never publishable, so only a branch can need this.
     if target != DETACHED_TARGET && has_remote() {
@@ -206,11 +211,21 @@ pub(super) fn undo_last_land() -> Result<()> {
 /// newer remote work is left alone. The lease rejects a remote that moved
 /// after the last fetch, so a stale tracking ref cannot authorize a clobber.
 fn revert_published_land(branch: &str, land: &CompletedLand) {
+    // A land that created no commit (its saves cancelled out, or hooks undid
+    // every change) ends on a commit that existed before it, so origin there
+    // proves no publish. Nothing local can prove one either: a tracking ref
+    // that once held a save does not say who moved origin off it. Pushing
+    // could publish saves that never left this checkout, so origin is left
+    // alone; `kt publish` puts the restored saves back there as a plain
+    // fast-forward when the user wants them.
+    if is_ancestor(&land.landed_head, &land.pre_land_sha) {
+        return;
+    }
     let remote = match remote_branch_tip(branch) {
         Ok(Some(remote)) => remote,
         Ok(None) => return,
         Err(error) => {
-            println!(
+            say!(
                 "{} Could not check `origin/{branch}`, so it was left untouched: {}",
                 "!".yellow(),
                 flatten_error(&format!("{error:#}"))
@@ -220,7 +235,7 @@ fn revert_published_land(branch: &str, land: &CompletedLand) {
     };
     if remote != land.landed_head {
         if is_ancestor(&land.landed_head, &remote) {
-            println!(
+            say!(
                 "{} `origin/{branch}` has commits on top of the land, so it was left untouched",
                 "!".yellow()
             );
@@ -228,7 +243,7 @@ fn revert_published_land(branch: &str, land: &CompletedLand) {
         return;
     }
 
-    let spinner = Spinner::start(format!("Restoring origin/{branch}"));
+    let spinner = Spinner::still(format!("Restoring origin/{branch}"));
     let reverted = execute_git(&[
         "push",
         &format!(
@@ -240,12 +255,12 @@ fn revert_published_land(branch: &str, land: &CompletedLand) {
     ]);
     spinner.stop();
     match reverted {
-        Ok(_) => println!("{} Restored the saves on `origin/{branch}`", "✓".green()),
-        Err(error) if remote_moved(&error) => println!(
+        Ok(_) => say!("{} Restored the saves on `origin/{branch}`", "✓".green()),
+        Err(error) if remote_moved(&error) => say!(
             "{} `origin/{branch}` moved since it was last fetched, so it was left untouched",
             "!".yellow()
         ),
-        Err(error) => println!(
+        Err(error) => say!(
             "{} Could not restore `origin/{branch}`: {}",
             "!".yellow(),
             flatten_error(&format!("{error:#}"))
@@ -260,20 +275,15 @@ fn remote_branch_tip(branch: &str) -> Result<Option<String>> {
     if let Some(tracked) = check_ref(&format!("refs/remotes/origin/{branch}")) {
         return Ok(Some(tracked));
     }
-    let branch_ref = format!("refs/heads/{branch}");
-    let spinner = Spinner::start(format!("Checking origin/{branch}"));
-    let listed = execute_git(&["ls-remote", "origin", &branch_ref]);
+    let spinner = Spinner::still(format!("Checking origin/{branch}"));
+    let tip = origin_branch_tip(branch);
     spinner.stop();
-    // The pattern also matches longer names ending in it, so take the exact ref.
-    Ok(listed?.lines().find_map(|line| {
-        let (sha, name) = line.split_once('\t')?;
-        (name == branch_ref).then(|| sha.to_string())
-    }))
+    tip
 }
 
 /// `refs/kite/pre_land` is a single repo-wide ref, so on its own it says
 /// nothing about where it belongs. Without this guard, landing in one place and
-/// undoing in another hard-resets — and force-pushes — the wrong branch to an
+/// undoing in another hard-resets - and force-pushes - the wrong branch to an
 /// unrelated commit.
 pub(super) fn guard_undo_target(head: &Head, recorded: &CompletedMarker) -> Result<String> {
     if recorded.target != head.land_key() {
@@ -507,7 +517,7 @@ pub(super) fn finish_completed_undo(transaction: &UndoTransaction) -> Result<()>
 }
 
 /// A recorded land target, which is a branch name or
-/// `DETACHED_TARGET` — never a `Head`, because the commit a detached land
+/// `DETACHED_TARGET` - never a `Head`, because the commit a detached land
 /// started from is not what the marker keeps.
 pub(super) fn describe_landed_target(landed_target: &str) -> String {
     if landed_target == DETACHED_TARGET {
@@ -527,13 +537,48 @@ pub(super) fn recover_landed_target(landed_target: &str, landed_head: &str) -> S
     }
 }
 
+/// Whether this checkout is the one `landing` was started in.
+///
+/// The recorded owner is the checkout's Git directory. Moving the repository,
+/// or reaching it through another mount, changes that path, and then no
+/// checkout matches it again. `HEAD` on the land's own transaction branch
+/// identifies the checkout just as well, so it is accepted once the recorded
+/// directory is gone. While that directory exists it alone is the owner: a
+/// windowed land's private checkout sits on the same branch.
+fn owns_landing(landing: &LandingLand) -> Result<bool> {
+    if landing.owner == current_worktree_key()? {
+        return Ok(true);
+    }
+    Ok(!Path::new(&landing.owner).exists()
+        && head_symbolic_ref().as_deref() == Some(landing.transaction_ref.as_str()))
+}
+
+/// Whether this checkout is the one that has to finish the unfinished land
+/// or undo in `state`.
+fn owns_recovery(state: &PreLandState) -> Result<bool> {
+    match state {
+        PreLandState::InProgress(transaction) => owns_landing(&transaction.landing),
+        _ => Ok(state.recovery_owner() == Some(current_worktree_key()?.as_str())),
+    }
+}
+
 /// Other worktrees can keep working, but only the owner can recover a rewrite.
 pub(crate) fn recovery_blocks_commands() -> Result<bool> {
     let state = pre_land_state();
     if let PreLandState::Inconsistent(problem) = &state {
         anyhow::bail!("{problem}. Run `kt undo` to inspect it before doing anything else.");
     }
-    Ok(stash::is_pending()? || state.recovery_owner() == Some(current_worktree_key()?.as_str()))
+    if owns_recovery(&state)? {
+        return Ok(true);
+    }
+    // No rewrite is unfinished here: a land finished, was rolled back, or
+    // stopped before it began, and only its stashed work is left over.
+    if stash::is_pending()? {
+        anyhow::bail!(
+            "Uncommitted work that `kt land --allow-dirty` set aside is still stashed. Run `kt undo` to restore it before doing anything else."
+        );
+    }
+    Ok(false)
 }
 
 /// Returns the settled marker it read, which a land then replaces.
@@ -545,7 +590,7 @@ pub(super) fn ensure_no_land_in_progress() -> Result<PreLandState> {
         );
     }
     if let Some(owner) = state.recovery_owner() {
-        let location = if current_worktree_key()? == owner {
+        let location = if owns_recovery(&state)? {
             "this worktree"
         } else {
             "another worktree"
@@ -562,7 +607,7 @@ pub(super) fn ensure_no_land_in_progress() -> Result<PreLandState> {
 ///
 /// Safe by construction: a branch target is only moved by the final step, so
 /// while landing is in progress it still points at every save, and the pre-land
-/// sha holds them for a detached one. A *mixed* reset is deliberate — it clears
+/// sha holds them for a detached one. A *mixed* reset is deliberate - it clears
 /// the half-staged index but leaves the worktree alone, so files a pre-commit
 /// hook rewrote (a formatter, say) survive.
 pub(super) fn restore_head(target: &Head, pre_land_sha: &str, transaction_ref: &str) -> Result<()> {
@@ -617,7 +662,7 @@ pub(super) fn restore_head(target: &Head, pre_land_sha: &str, transaction_ref: &
                 execute_git(&["reset", "--mixed", pre_land_sha])?;
             } else if branch_checked_out_elsewhere(branch)? {
                 checkout(&["--detach", pre_land_sha])?;
-                println!(
+                say!(
                     "{} `{branch}` is checked out in another worktree; recovery left this worktree detached at its saved commit",
                     "·".yellow()
                 );

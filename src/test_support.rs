@@ -156,7 +156,7 @@ pub(crate) fn init_isolated_repo(path: &Path) {
     let hooks = hooks.display().to_string();
     let hooks = hooks.replace('\\', "\\\\").replace('"', "\\\"");
     let config = format!(
-        "[user]\n\tname = Kite Test\n\temail = kite@example.com\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[core]\n\thooksPath = \"{hooks}\"\n"
+        "[user]\n\tname = Kite Test\n\temail = kite@example.com\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gpg]\n\tformat = openpgp\n[core]\n\thooksPath = \"{hooks}\"\n"
     );
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -179,7 +179,7 @@ pub(crate) fn init_repo() -> TempDir {
 }
 
 /// A repo wired to a bare `origin`, plus a branch that exists only on that
-/// remote — the shape that used to make `kt go` fork a divergent branch.
+/// remote - the shape that used to make `kt go` fork a divergent branch.
 pub(crate) fn init_repo_with_remote_branch(remote_branch: &str) -> (TempDir, TempDir) {
     let remote = TempDir::new("kite-test-remote");
     git(&remote.path, &["init", "--bare", "-q"]);
