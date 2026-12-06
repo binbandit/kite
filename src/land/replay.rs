@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use super::commits::{Tip, create_commits, saved_entries};
 use super::state::TRANSACTION_REF_PREFIX;
 use super::windows::{WindowPlan, name_saves};
+use crate::babysit::launchable;
 use crate::git::{
     Hooks, KiteBase, changed_paths, check_ref, current_worktree_key, empty_tree, execute_git,
     execute_git_with, repo_root, short_sha,
@@ -79,49 +80,65 @@ pub(super) fn ensure_hooks_reach_private_checkout() -> Result<()> {
         return Ok(());
     }
     // A relative path names a directory in each checkout, and the hooks at
-    // stake are the ones in it here. There are none when the setting is a
-    // global convention this repository does not follow.
+    // stake are the ones Git runs from it here. There are none when the
+    // setting is a global convention this repository does not follow.
     let here = repo_root()?.join(hooks_path);
     let directory = hooks_path.trim_end_matches('/');
     let hooks: Vec<String> = COMMIT_HOOKS
         .iter()
-        .filter(|hook| here.join(hook).is_file())
+        .filter(|hook| launchable(&here.join(hook)))
         .map(|hook| format!("{directory}/{hook}"))
         .collect();
-    if hooks.is_empty() {
-        return Ok(());
-    }
-    // Whether the saves hold them, asked in one call, the directory first.
-    let names: String = std::iter::once(directory)
-        .chain(hooks.iter().map(String::as_str))
-        .map(|path| format!("HEAD:{path}\n"))
-        .collect();
-    let saved = execute_git_with(&["cat-file", "--batch-check"], &[], Some(names.as_bytes()))?;
-    // A line each: `<id> <type> <size>`, or `<name> missing`.
-    let saved: Vec<&str> = saved.lines().collect();
-    let [saved_directory, saved_hooks @ ..] = saved.as_slice() else {
-        anyhow::bail!("Git did not say whether the saves hold the commit hooks");
+    let skipped = if directory.split('/').any(|part| part == "..") {
+        // The path can lead out of the checkout, and from the private one it
+        // would lead somewhere else. No saved file has such a name to ask
+        // Git about.
+        hooks.first()
+    } else {
+        first_not_saved(&hooks)?
     };
-    anyhow::ensure!(
-        saved_hooks.len() == hooks.len(),
-        "Git did not say whether the saves hold each commit hook"
-    );
-    let missing = |line: &str| line.ends_with(" missing");
-    // Git does not look through a symlink. A hooks path saved as one, to the
-    // directory that holds the hooks, is taken to bring them along.
-    if !missing(saved_directory) && saved_directory.split(' ').nth(1) != Some("tree") {
-        return Ok(());
-    }
-    let skipped = hooks
-        .iter()
-        .zip(saved_hooks)
-        .find(|(_, saved)| missing(saved));
-    if let Some((hook, _)) = skipped {
+    if let Some(hook) = skipped {
         anyhow::bail!(
             "The commit hook `{hook}` (core.hooksPath) is not among the saved files. This granularity commits in a private checkout of the saved files, where Git would not find the hook and would commit without running it. Land with the default granularity to run it, or pass --no-verify to skip hooks. No history was rewritten."
         );
     }
     Ok(())
+}
+
+/// The first of `paths` that a checkout of the saved files would not lead
+/// to. Git follows the saved symlinks on the way, as that checkout would.
+fn first_not_saved(paths: &[String]) -> Result<Option<&String>> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let names: String = paths.iter().map(|path| format!("HEAD:{path}\n")).collect();
+    let answers = execute_git_with(
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        &[],
+        Some(names.as_bytes()),
+    )?;
+    // In order, a line each: `<id> <type> <size>`, or `<name> missing`. A
+    // symlink Git could not follow to a saved file takes two.
+    let mut answers = answers.lines();
+    for path in paths {
+        let answer = answers
+            .next()
+            .context("Git did not say whether the saves hold each commit hook")?;
+        let saved = match answer.split(' ').next() {
+            // It leaves the saved files for the path on the next line. An
+            // absolute one is the same file from every checkout.
+            Some("symlink") => answers
+                .next()
+                .is_some_and(|target| Path::new(target).is_absolute()),
+            // It leads to nothing the saves hold.
+            Some("dangling" | "loop" | "notdir") => false,
+            _ => !answer.ends_with(" missing"),
+        };
+        if !saved {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 /// Removes the private checkout an interrupted land left behind, if any.

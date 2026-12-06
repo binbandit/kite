@@ -261,15 +261,17 @@ fn find_program(names: &[String], path: Option<OsString>) -> Option<PathBuf> {
         .find(|candidate| launchable(candidate))
 }
 
+/// Whether the system would run the file: on Unix, only one marked
+/// executable.
 #[cfg(unix)]
-fn launchable(path: &Path) -> bool {
+pub(crate) fn launchable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(windows)]
-fn launchable(path: &Path) -> bool {
+pub(crate) fn launchable(path: &Path) -> bool {
     path.is_file()
 }
 

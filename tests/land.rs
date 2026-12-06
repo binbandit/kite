@@ -2072,34 +2072,24 @@ fn a_windowed_land_refuses_hooks_its_private_checkout_would_skip() {
     );
 }
 
-/// The saves can hold the hooks directory and still not the hook: one each
-/// machine generates beside a tracked note. The private checkout gets the
-/// directory without it, and Git would commit there without running it.
+/// A hook that rejects every commit, as each machine generates it: the
+/// callers keep it out of the saves.
 #[cfg(unix)]
-#[test]
-fn a_windowed_land_refuses_a_hook_its_tracked_directory_does_not_hold() {
+fn write_rejecting_hook(hook: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let repo = init_repo();
-    write_file(&repo.path, ".githooks/README.md", "Run `make hooks`.\n");
-    git(&repo.path, &["add", "--all"]);
-    git(&repo.path, &["commit", "-qm", "chore: describe the hooks"]);
-    write_file(&repo.path, ".git/info/exclude", ".githooks/pre-commit\n");
-    write_file(
-        &repo.path,
-        ".githooks/pre-commit",
-        "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n",
-    );
-    std::fs::set_permissions(
-        repo.path.join(".githooks/pre-commit"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let saves = timed_saves(&repo.path, &[0, 1]);
-    git(&repo.path, &["config", "core.hooksPath", ".githooks"]);
+    std::fs::write(hook, "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
 
+/// Two windows of saves, then a land with `core.hooksPath` set. It is refused
+/// over the `pre-commit` hook there before the model is asked for anything,
+/// with the saves left as they were.
+#[cfg(unix)]
+fn assert_windowed_land_refused_over_hook_in(repo: &Path, hooks_path: &str) {
+    let saves = timed_saves(repo, &[0, 1]);
+    git(repo, &["config", "core.hooksPath", hooks_path]);
     let model = FakeModel::start(200);
-    let refused = model.land(&repo.path, &["land", "--yes", "-g", "fine"]);
-    // Refused before the model was asked for anything.
+    let refused = model.land(repo, &["land", "--yes", "-g", "fine"]);
     assert_eq!(model.finish(), 0);
 
     assert!(
@@ -2108,9 +2098,79 @@ fn a_windowed_land_refuses_a_hook_its_tracked_directory_does_not_hold() {
         String::from_utf8_lossy(&refused.stdout)
     );
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("`.githooks/pre-commit`"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("`{hooks_path}/pre-commit`")),
+        "{stderr}"
+    );
     assert!(stderr.contains("--no-verify"), "{stderr}");
-    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]).trim(), saves[1]);
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]).trim(), saves[1]);
+}
+
+/// The saves can hold the hooks directory and still not the hook: one each
+/// machine generates beside a tracked note. The private checkout gets the
+/// directory without it, and Git would commit there without running it.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_refuses_a_hook_its_tracked_directory_does_not_hold() {
+    let repo = init_repo();
+    write_file(&repo.path, ".githooks/README.md", "Run `make hooks`.\n");
+    git(&repo.path, &["add", "--all"]);
+    git(&repo.path, &["commit", "-qm", "chore: describe the hooks"]);
+    write_file(&repo.path, ".git/info/exclude", ".githooks/pre-commit\n");
+    write_rejecting_hook(&repo.path.join(".githooks/pre-commit"));
+
+    assert_windowed_land_refused_over_hook_in(&repo.path, ".githooks");
+}
+
+/// The same generated hook, with the hooks path a tracked symlink to the
+/// tracked directory it is generated into.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_refuses_a_generated_hook_behind_a_tracked_symlink() {
+    let repo = init_repo();
+    write_file(&repo.path, "tools/hooks/README.md", "Run `make hooks`.\n");
+    std::os::unix::fs::symlink("tools/hooks", repo.path.join(".githooks")).unwrap();
+    git(&repo.path, &["add", "--all"]);
+    git(&repo.path, &["commit", "-qm", "chore: describe the hooks"]);
+    write_file(&repo.path, ".git/info/exclude", "tools/hooks/pre-commit\n");
+    write_rejecting_hook(&repo.path.join("tools/hooks/pre-commit"));
+
+    assert_windowed_land_refused_over_hook_in(&repo.path, ".githooks");
+}
+
+/// A relative hooks path can lead out of the repository, to hooks shared by
+/// the checkouts beside it. From the private checkout it leads nowhere.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_refuses_hooks_kept_beside_the_repository() {
+    let repo = init_repo();
+    let shared = TempDir::new("kite-shared-hooks");
+    write_rejecting_hook(&shared.path.join("pre-commit"));
+    let hooks_path = format!("../{}", shared.path.file_name().unwrap().to_str().unwrap());
+
+    assert_windowed_land_refused_over_hook_in(&repo.path, &hooks_path);
+}
+
+/// Git runs a hook only if it is executable. One that is not, here a hook
+/// the user switched off, is not a hook the private checkout would skip.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_is_not_refused_over_a_hook_git_would_not_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = init_repo();
+    write_file(&repo.path, ".git/info/exclude", ".githooks/\n");
+    std::fs::create_dir(repo.path.join(".githooks")).unwrap();
+    let hook = repo.path.join(".githooks/pre-commit");
+    write_rejecting_hook(&hook);
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+    timed_saves(&repo.path, &[0, 1]);
+    git(&repo.path, &["config", "core.hooksPath", ".githooks"]);
+
+    let model = FakeModel::start(200);
+    let landed = model.land(&repo.path, &["land", "--yes", "-g", "fine"]);
+    model.finish();
+
+    assert_success(&landed);
 }
 
 /// A hooks path can be a tracked symlink to the directory that holds the
