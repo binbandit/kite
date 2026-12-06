@@ -55,8 +55,8 @@ case "$1 $2" in
       printf '%s\n' "$GH_PRS" ;;
     esac
     exit 0 ;;
+  'pr view') printf '%s\n' "$GH_PR_VIEW"; exit 0 ;;
   'pr edit') exit 0 ;;
-  'pr view') printf '{"state":"OPEN"}\n'; exit 0 ;;
   'pr create')
     if [ "$GH_CREATE_FAILURE" = 'true' ]; then exit 1; fi
     echo 'https://example.invalid/pull/1'; exit 0 ;;
@@ -65,8 +65,33 @@ echo 'unexpected gh command' >&2
 exit 1
 "#,
         );
-        std::fs::set_permissions(cli.path.join("gh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        // Stands in for OpenSSH: `ssh -G` resolves two aliases as entries in
+        // `~/.ssh/config` would and gives GitHub itself and an Enterprise
+        // server other `HostName`s, and any other call serves Git from the
+        // local remote, whichever repository path was asked for.
+        write_file(
+            &cli.path,
+            "ssh",
+            r#"#!/bin/sh
+for last in "$@"; do :; done
+if [ "$1" = '-G' ]; then
+  case "$last" in
+    github-work) last=github.com ;;
+    github-443) last=ssh.github.com ;;
+    github.com) last=bastion.internal ;;
+    ghe.corp.com) last=10.0.0.5 ;;
+  esac
+  printf 'hostname %s\n' "$last"
+  exit 0
+fi
+service=${last%% *}
+exec git "${service#git-}" "$EXPECTED_REPO"
+"#,
+        );
+        for tool in ["gh", "ssh"] {
+            std::fs::set_permissions(cli.path.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
         Self {
             repo,
             remote,
@@ -101,8 +126,12 @@ exit 1
             .arg(workflow)
             .current_dir(&self.repo.path)
             .env("PATH", std::env::join_paths(paths).unwrap())
-            // Keeps the developer's own PR writing skills out of the drafts.
+            // Keeps the developer's own PR writing skills out of the drafts,
+            // and their Git config: an `insteadOf` rule would send a
+            // github.com remote to the network.
             .env("HOME", &self.cli.path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GH_CALLS", self.cli.path.join("calls"))
             .env("GH_FAILURE", failure.to_string())
             .env("GH_PRS", prs)
@@ -206,6 +235,12 @@ fn open_pr(number: u32, title: &str, base: &str, head: &str) -> serde_json::Valu
         "headRepository": { "name": name },
         "headRepositoryOwner": { "login": owner },
     })
+}
+
+/// `gh pr view --json title,body` for a pull request nobody edited since
+/// `gh pr list` reported it.
+fn unedited(pr: &serde_json::Value) -> String {
+    serde_json::json!({ "title": pr["title"], "body": pr["body"] }).to_string()
 }
 
 #[test]
@@ -719,6 +754,7 @@ fn ship_refreshes_an_existing_pr_with_no_new_saves() {
     let (url, server) = model_server(vec![ship_draft()]);
     let output = repo
         .workflow_command("ship", &prs.to_string(), false)
+        .env("GH_PR_VIEW", unedited(&prs[0]))
         .env("KITE_OPENAI_URL", url)
         .env("KITE_OPENAI_API_KEY", "local-test-key")
         .output()
@@ -737,6 +773,75 @@ fn ship_refreshes_an_existing_pr_with_no_new_saves() {
         "{calls}"
     );
     assert!(!calls.contains("pr create"), "{calls}");
+}
+
+/// Editing a pull request replaces its whole description, so text changed
+/// on GitHub after Kite read it must stop the refresh.
+#[test]
+fn a_pull_request_edited_since_it_was_read_is_not_overwritten() {
+    let repo = PrRepo::new();
+    let prs = serde_json::json!([open_pr(1, "Old title", &repo.base, "owner/repo")]);
+    let mut edited = prs[0].clone();
+    edited["body"] = "Old title notes\n\nDo not merge before the migration runs.".into();
+    let (url, server) = model_server(vec![ship_draft()]);
+    let output = repo
+        .pr_command(&repo.base, &prs.to_string(), false)
+        .env("GH_PR_VIEW", unedited(&edited))
+        .env("KITE_OPENAI_URL", url)
+        .env("KITE_OPENAI_API_KEY", "local-test-key")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("edited on GitHub"), "{stderr}");
+    let calls = repo.calls();
+    assert!(!calls.contains("pr edit"), "{calls}");
+}
+
+/// A reply with nothing of the changes in it is not a plan to repair:
+/// shipping it would publish everything under a placeholder message.
+#[test]
+fn ship_stops_when_the_ai_reply_covers_none_of_the_changes() {
+    let replies = [
+        (
+            "coarse",
+            serde_json::json!({"groups": [{"message": "feat: everything", "files": ["src/invented.rs"]}]}),
+        ),
+        (
+            "per-save",
+            serde_json::json!({"messages": [{"id": 7, "message": "feat: another save"}]}),
+        ),
+        // Every change named, but only under messages the placeholder replaces.
+        (
+            "coarse",
+            serde_json::json!({"groups": [{"message": "[kite] save 12:00:00", "files": ["tracked.txt", "new.txt"]}]}),
+        ),
+        (
+            "per-save",
+            serde_json::json!({"messages": [{"id": 1, "message": ""}]}),
+        ),
+    ];
+    for (granularity, reply) in replies {
+        let repo = PrRepo::new();
+        edit_for_ship(&repo);
+        // Every attempt gets the same answer.
+        let (url, server) = model_server(vec![reply; 3]);
+        let output = repo
+            .ship_command("[]")
+            .args(["--granularity", granularity])
+            .env("KITE_OPENAI_URL", url)
+            .env("KITE_OPENAI_API_KEY", "local-test-key")
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(!output.status.success(), "{granularity}");
+        assert!(
+            git(&repo.repo.path, &["log", "-1", "--format=%s"]).starts_with("[kite] save"),
+            "{granularity}"
+        );
+        repo.assert_unpublished();
+    }
 }
 
 #[test]
@@ -915,6 +1020,33 @@ fn ship_babysit_launches_the_agent_with_the_pull_request() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("codex exited; stopped babysitting"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("left running"), "{stdout}");
+}
+
+/// The user quit the agent, not the server it had started for them, so Kite
+/// says that it closed it.
+#[test]
+fn ship_babysit_says_when_it_closes_what_the_agent_left_running() {
+    let repo = PrRepo::new();
+    write_executable(&repo.cli.path, "codex", "#!/bin/sh\nsleep 30 &\n");
+    let output = repo
+        .ship_command("[]")
+        .arg("--babysit")
+        .env("KITE_AGENT", "codex")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            "codex exited; stopped babysitting https://example.invalid/pull/1 and closed what it left running"
+        ),
         "{stdout}"
     );
 }
@@ -1098,6 +1230,62 @@ fn ship_to_parent_publishes_only_to_fork_and_can_skip_commit_hooks() {
         "pushed\n"
     );
     assert!(repo.calls().contains("pr create --head me:feature"));
+}
+
+/// `gh` resolves `~/.ssh/config` host aliases for the remotes it reads
+/// itself, but looks for GitHub at the alias when handed the same URL.
+#[test]
+fn an_ssh_host_alias_remote_is_named_to_gh_by_its_real_host() {
+    let repo = PrRepo::new();
+    let github = "ssh://github.com/owner/repo.git";
+    for (url, named) in [
+        ("git@github-work:owner/repo.git", github),
+        ("github-work:owner/repo.git", github),
+        ("git+ssh://git@github-work/owner/repo.git", github),
+        // GitHub's SSH endpoint on the HTTPS port is GitHub to `gh` as well.
+        ("ssh://git@github-443:443/owner/repo.git", github),
+        // GitHub itself is GitHub, whatever `HostName` SSH uses for it.
+        ("deploy@github.com:owner/repo.git", github),
+        // Where SSH connects for any other host is not where `gh` finds the
+        // API, so the host it knows is kept.
+        (
+            "git@ghe.corp.com:owner/repo.git",
+            "git@ghe.corp.com:owner/repo.git",
+        ),
+    ] {
+        git(&repo.repo.path, &["remote", "set-url", "origin", url]);
+        let _ = std::fs::remove_file(repo.cli.path.join("calls"));
+        let output = repo
+            .pr_command(&repo.base, "[]", false)
+            // Whatever the developer's own Git uses, this run uses the fake.
+            .env("GIT_SSH_COMMAND", "ssh")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{url}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Fetch and push URLs alike, every repository gh is handed is this one.
+        let calls = repo.calls();
+        let views: Vec<&str> = calls
+            .lines()
+            .filter(|call| call.starts_with("repo view "))
+            .collect();
+        assert!(!views.is_empty(), "{url}: {calls}");
+        assert!(
+            views
+                .iter()
+                .all(|call| call.starts_with(&format!("repo view {named} "))),
+            "{url}: {calls}"
+        );
+        assert!(calls.contains(&format!("--repo {named}")), "{url}: {calls}");
+    }
+    // Git itself still reached the remote through the alias.
+    assert_eq!(
+        git(&repo.repo.path, &["rev-parse", "HEAD"]),
+        git(&repo.remote.path, &["rev-parse", "feature"])
+    );
 }
 
 /// GitHub's own default wins over a local `origin/HEAD` recorded before the

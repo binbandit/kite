@@ -4,7 +4,7 @@ use super::state::{PreLandState, pre_land_state};
 use crate::git::{
     branch_to_publish, check_ref, execute_git, has_remote, is_ancestor, subjects_missing_from_head,
 };
-use crate::ui::{Spinner, confirm, overflow_note, pluralize};
+use crate::ui::{Spinner, confirm, overflow_note, pluralize, say, visible};
 use anyhow::{Result, anyhow};
 use colored::*;
 
@@ -16,25 +16,26 @@ const MAX_DROPPED_COMMITS_SHOWN: usize = 10;
 /// would resurrect the history we just rewrote.
 ///
 /// A bare `--force-with-lease` is not enough on its own. The lease compares
-/// against the local remote-tracking ref, and when that ref does not exist —
-/// the usual case for a branch someone else created — git has nothing to
+/// against the local remote-tracking ref, and when that ref does not exist -
+/// the usual case for a branch someone else created - git has nothing to
 /// compare and lets the push through, silently destroying their work. So the
 /// lease is always given an explicit expected sha, and the one case with no
 /// sha to give is the one case worth a round trip to resolve.
 pub(crate) fn publish_current_branch() -> Result<()> {
     if !has_remote() {
-        println!("{} No remote - history stays local", "·".dimmed());
+        say!("{} No remote - history stays local", "·".dimmed());
         return Ok(());
     }
 
     let branch = branch_to_publish()?;
+    let branch_ref = format!("refs/heads/{branch}");
     let remote_ref = format!("refs/remotes/origin/{branch}");
 
     // No fetch on the common path. The lease below is checked by git against
     // the remote's real state at push time, so a tracking ref that has gone
     // stale causes a safe rejection, never a clobber. Only when there is no
-    // tracking ref at all — nothing to lease against, which is precisely the
-    // dangerous case — is it worth a round trip to find out what is there.
+    // tracking ref at all - nothing to lease against, which is precisely the
+    // dangerous case - is it worth a round trip to find out what is there.
     let remote_sha = check_ref(&remote_ref).or_else(|| fetch_remote_tip(&branch));
 
     let force = match &remote_sha {
@@ -44,32 +45,41 @@ pub(crate) fn publish_current_branch() -> Result<()> {
         Some(sha) if is_ancestor(sha, "HEAD") => None,
         Some(sha) => {
             confirm_discarding_remote_commits(&branch, sha)?;
-            Some(format!("--force-with-lease={branch}:{sha}"))
+            Some(format!("--force-with-lease={branch_ref}:{sha}"))
         }
     };
 
-    let mut args = vec!["push", "--set-upstream", "origin", &branch];
+    // Full ref names on both sides. Given a bare branch name, Git picks the
+    // refs itself: `push.default=upstream` writes the branch's upstream, and
+    // a tag of the same name is ambiguous. Either way the ref written would
+    // not be the one checked above.
+    let refspec = format!("{branch_ref}:{branch_ref}");
+    let mut args = vec!["push", "--set-upstream", "origin", &refspec];
     if let Some(force) = &force {
         args.push(force);
     }
 
-    let spinner = Spinner::start(format!("Publishing {branch}"));
+    // Still, like every spinner over a network git call: git and ssh ask for
+    // credentials on this terminal, and a redraw would erase the question.
+    let spinner = Spinner::still(format!("Publishing {branch}"));
     let pushed = execute_git(&args);
     spinner.stop();
 
     pushed.map_err(|error| {
         // A rejected lease has one cause and one fix, and git's four lines of
         // remote URLs and ref arrows only bury them. Everything else - auth,
-        // a missing remote, a hook - still needs git's own words.
+        // a missing remote, a hook - still needs git's own words. The fetch
+        // prunes because a branch deleted on origin leaves its tracking ref
+        // behind, and fetching the branch by name cannot remove it.
         if remote_moved(&error) {
             anyhow!(
-                "Push rejected - `origin/{branch}` has moved since you last fetched it. Run `git fetch origin {branch}` to see what changed, then rerun `kt publish`."
+                "Push rejected - `origin/{branch}` has moved or been deleted since you last fetched it. Run `git fetch --prune origin` to see what changed, then rerun `kt publish`."
             )
         } else {
             error.context(format!("Could not publish `{branch}`"))
         }
     })?;
-    println!("{} Published {}", "✓".green(), branch.bold());
+    say!("{} Published {}", "✓".green(), branch.bold());
     Ok(())
 }
 
@@ -79,7 +89,7 @@ pub(crate) fn publish_current_branch() -> Result<()> {
 /// as they are. A branch origin does not have fails to fetch, which leaves
 /// nothing to lease against.
 fn fetch_remote_tip(branch: &str) -> Option<String> {
-    let spinner = Spinner::start(format!("Checking origin/{branch}"));
+    let spinner = Spinner::still(format!("Checking origin/{branch}"));
     let fetched = execute_git(&["fetch", "origin", &format!("refs/heads/{branch}")]);
     spinner.stop();
     fetched.ok()?;
@@ -111,17 +121,17 @@ fn confirm_discarding_remote_commits(branch: &str, remote_sha: &str) -> Result<(
     }
     let dropped = subjects_missing_from_head(remote_sha)?;
 
-    println!(
+    say!(
         "{} `origin/{branch}` has {} that {} does not:",
         "!".yellow(),
         pluralize(dropped.len(), "commit"),
         "your branch".bold()
     );
     for subject in dropped.iter().take(MAX_DROPPED_COMMITS_SHOWN) {
-        println!("     {} {}", "-".dimmed(), subject);
+        say!("     {} {}", "-".dimmed(), visible(subject));
     }
     if let Some(note) = overflow_note(dropped.len(), MAX_DROPPED_COMMITS_SHOWN) {
-        println!("     {}", note.dimmed());
+        say!("     {}", note.dimmed());
     }
 
     if confirm("Publishing will discard them from the remote. Continue?")? {

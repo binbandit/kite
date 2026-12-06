@@ -11,14 +11,14 @@ use colored::*;
 use serde::Deserialize;
 use std::process::Command;
 
-use crate::ai::{self, extract_json_block};
+use crate::ai::{self, extract_json_block, without_control_characters};
 use crate::diff::{MAX_DIFF_BYTES, render_diff};
 use crate::git::{
     Hooks, branch_to_publish, check_ref, configured_base_remote, execute_git, get_default_branch,
     has_remote, is_save_subject, repo_root,
 };
 use crate::land::{Granularity, LandOptions, land, publish_current_branch};
-use crate::ui::{Spinner, confirm, pluralize, print_ai_unavailable};
+use crate::ui::{Spinner, confirm, pluralize, print_ai_unavailable, say, say_raw, visible};
 
 mod guidance;
 use guidance::{Guidance, find_pr_skills, find_pr_template};
@@ -205,8 +205,8 @@ fn prepare_pull_request(options: &PrOptions) -> Result<PreparedPr> {
     let origin_url = remote_url("origin")?;
     let origin = view_repository(&origin_url)?;
     let push_url = execute_git(&["remote", "get-url", "--push", "origin"])?;
-    let push_url = push_url.trim();
-    if push_url != origin_url && !view_repository(push_url)?.is(&origin) {
+    let push_url = repository_for_gh(push_url.trim());
+    if push_url != origin_url && !view_repository(&push_url)?.is(&origin) {
         anyhow::bail!(
             "`kt pr` requires origin's fetch and push URLs to point to the same GitHub repository."
         );
@@ -291,7 +291,7 @@ async fn create_prepared_pull_request(
     };
     print_flow_header(&context.branch, &destination);
     if let Some(existing) = &existing {
-        println!("{} Already open: {}", "·".cyan(), existing.url);
+        say!("{} Already open: {}", "·".cyan(), existing.url);
     }
     ensure_branch_unchanged(&context.branch, &head)?;
     publish_current_branch()?;
@@ -308,32 +308,33 @@ async fn create_prepared_pull_request(
         Err(error) => {
             print_ai_unavailable(&error);
             if let Some(existing) = existing {
-                println!("{} Leaving the pull request as is", "·".yellow());
+                say!("{} Leaving the pull request as is", "·".yellow());
                 return Ok(Some(existing.url));
             }
             fallback_draft(&context)
         }
     };
     if let Some(existing) = existing.as_ref().filter(|pr| drafts_match(&draft, pr)) {
-        println!("{} Pull request already reflects the branch", "✓".green());
+        say!("{} Pull request already reflects the branch", "✓".green());
         return Ok(Some(existing.url.clone()));
     }
 
-    println!("{} Draft:", "·".cyan());
-    print!("{}", render_preview(&draft));
+    say!("{} Draft:", "·".cyan());
+    say_raw!("{}", render_preview(&draft));
     let question = if existing.is_some() {
         "Update the pull request?"
     } else {
         "Create pull request?"
     };
     if !options.yes && !confirm(question)? {
-        println!("{} Aborted - no pull request changes made", "·".red());
+        say!("{} Aborted - no pull request changes made", "·".red());
         return Ok(None);
     }
     ensure_branch_unchanged(&context.branch, &head)?;
 
     match existing {
         Some(existing) => {
+            ensure_pull_request_unchanged(&existing, &target.url)?;
             gh(&[
                 "pr",
                 "edit",
@@ -345,13 +346,13 @@ async fn create_prepared_pull_request(
                 "--body",
                 &draft.body,
             ])?;
-            println!("{} Updated {}", "✓".green(), existing.url);
+            say!("{} Updated {}", "✓".green(), existing.url);
             Ok(Some(existing.url))
         }
         None => {
             let url = gh_pr_create(&target.url, &draft, &head_ref, &context.base, options.draft)?;
             let url = url.trim();
-            println!("{} {url}", "✓".green());
+            say!("{} {url}", "✓".green());
             Ok(Some(url.to_string()))
         }
     }
@@ -366,8 +367,32 @@ fn ensure_branch_unchanged(branch: &str, head: &str) -> Result<()> {
     Ok(())
 }
 
+/// The draft was built on the title and body read at the start, and editing
+/// the pull request replaces both. Anything changed on GitHub since then
+/// would be lost, so stop instead. GitHub has no conditional update: an edit
+/// made between this check and Kite's own is still overwritten.
+fn ensure_pull_request_unchanged(existing: &ExistingPr, repository: &str) -> Result<()> {
+    let raw = gh(&[
+        "pr",
+        "view",
+        &existing.url,
+        "--repo",
+        repository,
+        "--json",
+        "title,body",
+    ])?;
+    let current: PrDraft =
+        serde_json::from_str(&raw).context("Could not read the pull request from GitHub CLI")?;
+    if current.title != existing.title || current.body != existing.body {
+        anyhow::bail!(
+            "The pull request was edited on GitHub after Kite read it. Run `kt pr` again to refresh from its current text."
+        );
+    }
+    Ok(())
+}
+
 fn print_flow_header(branch: &str, base: &str) {
-    println!(
+    say!(
         "{} {} {} {}",
         "·".cyan(),
         branch.bold(),
@@ -404,10 +429,74 @@ pub(crate) fn gh(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy_owned(output.stdout))
 }
 
+/// A remote's URL, in the form `gh` is handed it.
 fn remote_url(remote: &str) -> Result<String> {
-    Ok(execute_git(&["remote", "get-url", remote])?
-        .trim()
-        .to_string())
+    let url = execute_git(&["remote", "get-url", remote])?;
+    Ok(repository_for_gh(url.trim()))
+}
+
+/// For the remotes it reads itself, `gh` accepts every SSH address Git does
+/// and resolves `~/.ssh/config` host aliases. For a repository named in an
+/// argument it does neither, and looks for GitHub at the alias. So an SSH
+/// remote whose host OpenSSH resolves to GitHub is named
+/// `ssh://github.com/<path>`; every other URL is passed as written.
+fn repository_for_gh(url: &str) -> String {
+    match split_ssh_remote(url) {
+        Some((host, path)) if is_github(host) || reaches_github(host) => {
+            format!("ssh://github.com/{path}")
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// GitHub itself, or its SSH-over-HTTPS endpoint, whatever `HostName` an
+/// SSH config gives it, such as a bastion.
+fn is_github(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")
+}
+
+/// The host and path of a remote reached over SSH, written either as
+/// `ssh://[user@]host[:port]/path` (or Git's `git+ssh://` and `ssh+git://`)
+/// or as scp-like `[user@]host:path`, which Git reads as SSH when no slash
+/// comes before the colon.
+fn split_ssh_remote(url: &str) -> Option<(&str, &str)> {
+    let ssh_url = ["ssh://", "git+ssh://", "ssh+git://"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme));
+    let (authority, path) = match ssh_url {
+        Some(rest) => rest.split_once('/')?,
+        // Another scheme, or a Windows path, is not an scp-like address.
+        None if url.contains("://") || url.contains('\\') => return None,
+        None => url
+            .split_once(':')
+            .filter(|(authority, _)| !authority.contains('/'))?,
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_user, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _port)| host);
+    // A bracketed IPv6 address is not an alias, and stays as written.
+    (!host.is_empty() && !host.starts_with('[')).then_some((host, path))
+}
+
+/// Whether OpenSSH connects to GitHub for `host`, an `~/.ssh/config` alias,
+/// resolved as `gh` resolves its own remotes: by the `hostname` that
+/// `ssh -G` reports. Any other `HostName`, such as an internal address for
+/// GitHub Enterprise, is not where `gh` finds the API, so that host stands as
+/// written, as it does without a working `ssh`.
+fn reaches_github(host: &str) -> bool {
+    let Some(output) = Command::new("ssh")
+        .args(["-G", "--", host])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .is_some_and(|hostname| is_github(hostname.trim()))
 }
 
 fn view_repository(url: &str) -> Result<Repository> {
@@ -546,11 +635,19 @@ fn collect_pr_context(branch: String, base: String, remote: &str, head: &str) ->
 
 fn announce_guidance(context: &PrContext) {
     if let Some(template) = &context.template {
-        println!("{} Template {}", "·".cyan(), template.label.dimmed());
+        say!(
+            "{} Template {}",
+            "·".cyan(),
+            visible(&template.label).dimmed()
+        );
     }
     if !context.skills.is_empty() {
         let names: Vec<&str> = context.skills.iter().map(|s| s.label.as_str()).collect();
-        println!("{} Skills {}", "·".cyan(), names.join(", ").dimmed());
+        say!(
+            "{} Skills {}",
+            "·".cyan(),
+            visible(&names.join(", ")).dimmed()
+        );
     }
 }
 
@@ -658,8 +755,8 @@ fn parse_draft(raw: &str) -> Result<PrDraft> {
     })?;
 
     let draft = PrDraft {
-        title: draft.title.trim().to_string(),
-        body: draft.body.trim().to_string(),
+        title: without_control_characters(&draft.title).trim().to_string(),
+        body: without_control_characters(&draft.body).trim().to_string(),
     };
     if draft.title.is_empty() || draft.body.is_empty() {
         anyhow::bail!("Model reply left the title or body empty");
@@ -760,10 +857,10 @@ fn humanize_branch(branch: &str) -> String {
 }
 
 fn render_preview(draft: &PrDraft) -> String {
-    let mut preview = format!("\n  {}\n", draft.title.bold());
+    let mut preview = format!("\n  {}\n", visible(&draft.title).bold());
     preview.push_str(&format!("  {}\n", "─".repeat(40).dimmed()));
     for line in draft.body.lines() {
-        preview.push_str(&format!("  {line}\n"));
+        preview.push_str(&format!("  {}\n", visible(line)));
     }
     preview.push('\n');
     preview
@@ -889,6 +986,45 @@ mod tests {
         let err =
             parse_draft(r#"{"title":"  ","body":"Body."}"#).expect_err("blank title should fail");
         assert!(format!("{err:#}").contains("title or body"));
+    }
+
+    /// The preview is what the user approves, so the draft must not be able
+    /// to erase or redraw part of it, and a NUL would stop `gh` from running.
+    #[test]
+    fn parse_draft_drops_control_characters() {
+        let draft =
+            parse_draft(r#"{"title":"feat: add\u0007 pr","body":"a\u001b[2K\rb\u0000\r\nc\td"}"#)
+                .expect("the draft should parse");
+
+        assert_eq!(draft.title, "feat: add pr");
+        assert_eq!(draft.body, "a[2Kb\nc\td");
+    }
+
+    #[test]
+    fn ssh_remotes_are_told_apart_from_other_urls() {
+        for (url, host) in [
+            ("git@github-work:owner/repo.git", "github-work"),
+            ("github-work:owner/repo.git", "github-work"),
+            ("ssh://git@github-work/owner/repo.git", "github-work"),
+            ("ssh://github-work:2222/owner/repo.git", "github-work"),
+            ("git+ssh://git@github-work/owner/repo.git", "github-work"),
+            ("ssh+git://github-work/owner/repo.git", "github-work"),
+        ] {
+            assert_eq!(
+                split_ssh_remote(url),
+                Some((host, "owner/repo.git")),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://github.com/owner/repo.git",
+            "/srv/git/with:colon/repo.git",
+            "../repo.git",
+            r"C:\repos\repo.git",
+            "ssh://[::1]:2222/owner/repo.git",
+        ] {
+            assert_eq!(split_ssh_remote(url), None, "{url}");
+        }
     }
 
     #[test]

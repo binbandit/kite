@@ -24,6 +24,8 @@ jobs:
       should_release: ${{ steps.meta.outputs.should_release }}
       tag_exists: ${{ steps.meta.outputs.tag_exists }}
     steps:
+      # Full history with every tag: release commits are reachable only through
+      # their tags, and the previous release decides what is new.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -165,8 +167,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Use the source that was built. If the default branch advanced during
-      # builds, an ordinary push rejects it without overwriting newer changes.
+      # Release the source that was tested and built, even if the default
+      # branch advanced during the builds.
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
@@ -183,24 +185,68 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Nothing is pushed to the default branch, so no rejected push stops an
+      # older run that is re-run after a newer release went out. Without this
+      # it would tag and publish older source as the latest release. A re-run
+      # after its release was finished another way would turn that release
+      # back into a draft and replace its assets with another build.
+      - name: Refuse to publish an out-of-date or finished release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Anchored, because ls-remote also matches the pattern after any `/`.
+          newest=$(git ls-remote --tags --refs origin 'refs/tags/[0-9][0-9][0-9][0-9].[0-1][0-9].[0-3][0-9]' | sed 's#.*refs/tags/##' | sort | tail -n 1)
+          if [[ -n "$newest" && "$newest" > "$RELEASE_TAG" ]]; then
+            echo "::error::Release $newest is newer than $RELEASE_TAG, so this run is out of date."
+            exit 1
+          fi
+          # Only a confirmed draft or a confirmed absence lets the run go on, as
+          # in prepare_release.py. A lookup that fails any other way stops it:
+          # guessing could replace the assets of a published release.
+          if lookup=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft 2>&1); then
+            if [[ "$lookup" != true ]]; then
+              echo "::error::Release $RELEASE_TAG is already published."
+              exit 1
+            fi
+          elif [[ "$lookup" != *"HTTP 404"* ]]; then
+            echo "::error::Could not check whether release $RELEASE_TAG is published: $lookup"
+            exit 1
+          fi
+
+      # The default branch only takes changes through pull requests, so the
+      # release commit (version, lockfile, changelog) is never pushed to it.
+      # The commit stays reachable through its tag alone.
       - name: Commit and tag the tested source
         if: needs.prepare.outputs.tag_exists == 'false'
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         shell: bash
         run: |
           set -euo pipefail
           git add Cargo.toml Cargo.lock CHANGELOG.md
+          # "Re-run failed jobs" after a failed upload finds the tag already
+          # pushed. Reuse it only if it holds exactly what this run built.
+          if git fetch --quiet --depth=1 origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" 2>/dev/null; then
+            if [[ "$(git write-tree)" != "$(git rev-parse "$RELEASE_TAG^{tree}")" ]]; then
+              echo "::error::Tag $RELEASE_TAG already exists with different contents than this run built."
+              exit 1
+            fi
+            echo "Tag $RELEASE_TAG already holds this release; nothing to push."
+            exit 0
+          fi
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "chore(release): $RELEASE_TAG [skip-ci]"
           git tag "$RELEASE_TAG"
-          git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/$RELEASE_TAG"
+          git push origin "refs/tags/$RELEASE_TAG"
 
       # A draft keeps partial uploads private. Retrying uses the existing tag
       # and replaces its draft assets before making the release public.
       - name: Upload release draft
-        uses: softprops/action-gh-release@v3
+        # Pinned: this is the only third-party code that holds the write token.
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           name: Release ${{ needs.prepare.outputs.release_tag }}

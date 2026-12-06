@@ -150,7 +150,7 @@ fn render_land_plan_numbers_commits_and_lists_their_files() {
 
 /// The state a repository landed by a pre-atomic Kite is left in: a
 /// pointer with nothing recorded beside it. It used to classify as a
-/// broken marker, which blocked every command in the repository —
+/// broken marker, which blocked every command in the repository -
 /// including the `kt undo` the error told you to run.
 #[test]
 fn a_bare_pre_land_pointer_does_not_block_commands() {
@@ -339,6 +339,9 @@ fn formatting_preserves_separate_commit_groups() {
     assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
 }
 
+/// Staging a file beneath a path that is still a file removes that file from
+/// the index. Its deletion belongs to the next group, which must not be
+/// absorbed into this commit.
 #[test]
 fn replacing_a_file_with_a_directory_cannot_absorb_another_group() {
     let _lock = acquire_cwd_lock();
@@ -359,12 +362,15 @@ fn replacing_a_file_with_a_directory_cannot_absorb_another_group() {
         &repo.path,
         &scope.base,
         &[
-            files_commit("refactor: remove old entry", &["entry"]),
             files_commit("feat: nested entry", &["entry/file.txt"]),
+            files_commit("refactor: remove old entry", &["entry"]),
         ],
     )
-    .expect_err("a directory path must not silently absorb the next commit");
-    assert!(format!("{error:#}").contains("outside this commit's planned files"));
+    .expect_err("adding the directory must not silently absorb the file's deletion");
+    assert!(
+        format!("{error:#}").contains("Staging included \"entry\" outside"),
+        "{error:#}"
+    );
     assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), saved);
     assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
 }
@@ -449,6 +455,60 @@ fn landing_stages_a_file_force_added_past_an_ignore_rule() {
         git(&repo.path, &["show", "HEAD:secret.txt"]),
         "saved anyway\n"
     );
+}
+
+/// Saves the files on disk cannot reproduce: one that stops tracking a file
+/// the user keeps, now ignored, and a mode recorded in the index alone.
+/// Staging from the working tree re-added the first and lost the second.
+#[test]
+fn landing_stages_saved_entries_the_files_on_disk_do_not_show() {
+    let _lock = acquire_cwd_lock();
+    let repo = init_repo();
+
+    write_file(&repo.path, ".env", "SECRET=1\n");
+    write_file(&repo.path, "run.sh", "echo hi\n");
+    git(&repo.path, &["add", ".env", "run.sh"]);
+    git(&repo.path, &["commit", "-m", "chore: add env by mistake"]);
+
+    git(&repo.path, &["rm", "-q", "--cached", ".env"]);
+    write_file(&repo.path, ".gitignore", ".env\n");
+    git(&repo.path, &["add", ".gitignore"]);
+    git(&repo.path, &["config", "core.fileMode", "false"]);
+    git(&repo.path, &["update-index", "--chmod=+x", "run.sh"]);
+    git(&repo.path, &["commit", "-m", "[kite] save 12:00:00"]);
+
+    let pre_land_tree = git(&repo.path, &["rev-parse", "HEAD^{tree}"]);
+    let scope = collect_land_scope_in_repo(&repo.path, false)
+        .expect("land scope should collect")
+        .expect("kite saves should be landable");
+    assert_eq!(scope.files.paths(), [".env", ".gitignore", "run.sh"]);
+
+    execute_land_in_repo(
+        &repo.path,
+        &scope.base,
+        &[files_commit(
+            "chore: stop tracking .env",
+            &[".env", ".gitignore", "run.sh"],
+        )],
+    )
+    .expect("a save the files on disk cannot reproduce should still land");
+
+    assert_eq!(
+        git(&repo.path, &["rev-parse", "HEAD^{tree}"]),
+        pre_land_tree
+    );
+    assert_eq!(git(&repo.path, &["ls-tree", "HEAD", ".env"]), "");
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert_eq!(
+        git(&repo.path, &["ls-tree", "HEAD", "run.sh"])
+            .split_whitespace()
+            .next(),
+        Some("100755")
+    );
+    assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
 }
 
 /// A rename reaches landing as a deletion plus an addition. Both halves
@@ -650,8 +710,8 @@ fn landing_stages_awkward_paths_literally() {
     );
 }
 
-/// `git add` re-runs the repository's clean filters, so a landed file has
-/// to hash back to the blob its save recorded.
+/// Line-ending normalization makes the saved blob differ from the file on
+/// disk. Landing stages the blob its save recorded, so the tree is the same.
 #[test]
 fn landing_a_normalized_file_reproduces_the_saved_tree() {
     let _lock = acquire_cwd_lock();
@@ -863,7 +923,7 @@ fn undo_of_a_quicksave_keeps_edits_made_since_and_needs_no_clean_tree() {
     git(&repo.path, &["add", "tracked.txt"]);
     git(&repo.path, &["commit", "-m", "[kite] save 12:00:00"]);
 
-    // Kept working after the save — undo must not require a clean tree,
+    // Kept working after the save - undo must not require a clean tree,
     // and must not roll the newer edit back.
     write_file(&repo.path, "tracked.txt", "newer than the save\n");
 
@@ -1079,7 +1139,7 @@ fn execute_land_moves_a_detached_head_onto_the_landed_commits() {
     )
     .expect("a detached land should succeed");
 
-    // HEAD is still detached — just on the landed commit now.
+    // HEAD is still detached - just on the landed commit now.
     assert!(
         with_repo_cwd(&repo.path, head_symbolic_ref).is_none(),
         "landing must not attach HEAD to a branch"
@@ -1304,7 +1364,7 @@ fn undo_refuses_when_the_land_was_on_a_branch_and_head_is_detached() {
     )
     .expect("land should succeed");
 
-    // Same commit, but reached without the branch — undo would leave the
+    // Same commit, but reached without the branch - undo would leave the
     // branch pointing at the landed history it was supposed to remove.
     git(&repo.path, &["checkout", "-q", "--detach"]);
     let protected_head = git(&repo.path, &["rev-parse", "HEAD"]);
@@ -2070,6 +2130,40 @@ fn an_interrupted_branch_land_requires_explicit_undo() {
     assert!(check_ref_in(&repo.path, PRE_LAND_REF).is_none());
 }
 
+/// The recorded owner is the checkout's path, which moving the repository or
+/// mounting it elsewhere changes. `HEAD` on the land's own transaction branch
+/// still says whose it is, so the moved checkout stays blocked and recovers.
+#[test]
+fn an_interrupted_land_is_recovered_after_the_repository_moves() {
+    let _lock = acquire_cwd_lock();
+    let holder = TempDir::new("kite-moved-repo");
+    let original = holder.path.join("before");
+    std::fs::create_dir(&original).unwrap();
+    crate::test_support::init_isolated_repo(&original);
+    write_file(&original, "tracked.txt", "base\n");
+    git(&original, &["add", "tracked.txt"]);
+    git(&original, &["commit", "-qm", "chore: initial"]);
+    write_file(&original, "tracked.txt", "saved change\n");
+    git(&original, &["commit", "-qam", "[kite] save 12:00:00"]);
+    let saves_head = git(&original, &["rev-parse", "HEAD"]);
+    let branch = git(&original, &["symbolic-ref", "HEAD"]);
+    let base = KiteBase::Commit(git(&original, &["rev-parse", "HEAD~1"]).trim().to_string());
+    leave_interrupted_land(&original, &base);
+
+    let moved = holder.path.join("after");
+    std::fs::rename(&original, &moved).unwrap();
+
+    assert!(
+        with_repo_cwd(&moved, recovery_blocks_commands).unwrap(),
+        "a save here would be committed onto the half-built land"
+    );
+    undo_in_repo(&moved).expect("the moved checkout should recover its own land");
+    assert_eq!(git(&moved, &["symbolic-ref", "HEAD"]), branch);
+    assert_eq!(git(&moved, &["rev-parse", "HEAD"]), saves_head);
+    assert_eq!(git(&moved, &["status", "--porcelain"]), "");
+    assert!(check_ref_in(&moved, PRE_LAND_REF).is_none());
+}
+
 #[test]
 fn healing_leaves_a_finished_land_alone() {
     let _lock = acquire_cwd_lock();
@@ -2287,18 +2381,18 @@ fn failed_land_keeps_files_a_hook_rewrote() {
     assert_eq!(content, "reformatted by a hook\n");
 }
 
-/// A file replaced by a directory: staging the old path also stages the new
-/// files beneath it. Splitting them across commits must stop the land rather
-/// than let the first commit absorb the second's files.
+/// A file replaced by a directory can land as two commits when the file's
+/// deletion comes first: each stages exactly its own saved entry, while the
+/// directory already sits where the file was on disk.
 #[test]
-fn a_file_replaced_by_a_directory_cannot_be_split_across_commits() {
+fn a_file_replaced_by_a_directory_lands_split_with_the_deletion_first() {
     let _lock = acquire_cwd_lock();
     let repo = init_repo();
     std::fs::remove_file(repo.path.join("tracked.txt")).expect("file should be removed");
     write_file(&repo.path, "tracked.txt/nested.txt", "now a directory\n");
     git(&repo.path, &["add", "-A"]);
     git(&repo.path, &["commit", "-m", "[kite] save 12:00:00"]);
-    let saved = git(&repo.path, &["rev-parse", "HEAD"]);
+    let saved_tree = git(&repo.path, &["rev-parse", "HEAD^{tree}"]);
     let scope = collect_land_scope_in_repo(&repo.path, false)
         .expect("scope should collect")
         .expect("save should be landable");
@@ -2307,7 +2401,7 @@ fn a_file_replaced_by_a_directory_cannot_be_split_across_commits() {
         ["tracked.txt", "tracked.txt/nested.txt"]
     );
 
-    let error = execute_land_in_repo(
+    execute_land_in_repo(
         &repo.path,
         &scope.base,
         &[
@@ -2315,13 +2409,13 @@ fn a_file_replaced_by_a_directory_cannot_be_split_across_commits() {
             files_commit("feat: add the directory", &["tracked.txt/nested.txt"]),
         ],
     )
-    .expect_err("the first commit would have absorbed the second's file");
+    .expect("the deletion and the directory should land as two commits");
 
-    assert!(
-        format!("{error:#}").contains("Staging included"),
-        "{error:#}"
+    assert_eq!(
+        git(&repo.path, &["ls-tree", "-r", "--name-only", "HEAD^"]),
+        "other.txt\n"
     );
-    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), saved);
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD^{tree}"]), saved_tree);
     assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
 }
 
@@ -2397,7 +2491,11 @@ fn an_unreadable_marker_says_what_is_wrong_with_it() {
     let repo = init_repo();
     let record = r#"{"version":99,"phase":"empty"}"#;
     let blob = with_repo_cwd(&repo.path, || {
-        execute_git_with(&["hash-object", "-w", "--stdin"], &[], Some(record))
+        execute_git_with(
+            &["hash-object", "-w", "--stdin"],
+            &[],
+            Some(record.as_bytes()),
+        )
     })
     .expect("marker should be written");
     git(&repo.path, &["update-ref", LAND_STATE_REF, blob.trim()]);

@@ -1,3 +1,6 @@
+// Output goes through `ui::say!`, which survives a closed pipe.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod ai;
 mod babysit;
 mod clock;
@@ -16,19 +19,23 @@ mod test_support;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use colored::*;
+use std::collections::HashSet;
+use std::io::Write;
 use std::process::ExitCode;
 
 use crate::babysit::{AgentFlags, Harness};
 use crate::git::{
-    Hooks, SAVE_PREFIX, base_remote, check_ref, commit_git, ensure_no_git_operation, execute_git,
-    get_default_branch, has_remote, has_staged_changes, has_unmerged_paths,
-    is_inside_git_repository, kite_save_stack, lock_current_worktree,
+    Head, Hooks, SAVE_PREFIX, StatusEntry, base_remote, check_ref, commit_git,
+    ensure_no_git_operation, execute_git, execute_git_bytes, get_default_branch,
+    has_commits_no_ref_holds, has_remote, head_position, is_inside_git_repository, kite_save_stack,
+    lock_current_worktree, origin_branch_tip, origin_fetches_every_branch, recorded_default_branch,
+    short_sha, staged_paths, status_entries, unstage_keeping_marks,
 };
 use crate::land::{
     Granularity, LandOptions, land, publish_current_branch, recovery_blocks_commands, undo,
 };
 use crate::pr::{PrOptions, create_pull_request, ship};
-use crate::ui::{Spinner, pluralize};
+use crate::ui::{Spinner, pluralize, say, visible};
 
 const WORKFLOW_HELP: &str = "\
 Everyday flow:
@@ -127,7 +134,9 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{} {error:#}", "✗".red());
+            // Best effort, like stdout: a closed stderr must not turn the
+            // failure being reported into a panic.
+            let _ = writeln!(std::io::stderr(), "{} {error:#}", "✗".red());
             ExitCode::FAILURE
         }
     }
@@ -217,63 +226,99 @@ fn block_on<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
 fn save() -> Result<()> {
     ensure_no_git_operation("kt")?;
 
-    let status = execute_git(&[
+    let status = execute_git_bytes(&[
         "status",
         "--porcelain",
+        "-z",
         "--ignore-submodules=none",
         // `add -A` takes untracked files whatever `status.showUntrackedFiles`
         // says, so they must count as something to save.
         "--untracked-files=normal",
     ])?;
 
+    let status = status_entries(&status);
+
     // Committing here would either fail with a wall of git hints or record the
     // conflict markers as if they were real content. An unfinished merge was
     // refused above, so these come from something like a conflicted stash pop.
-    if has_unmerged_paths(&status) {
+    if status.iter().any(StatusEntry::is_unmerged) {
         anyhow::bail!(
             "This repository has unresolved conflicts. Fix the conflicted files and `git add` them before saving."
         );
     }
 
-    if status.trim().is_empty() {
-        let note = match kite_save_stack()? {
-            Some(stack) => format!(
+    if status.is_empty() {
+        let note = match kite_save_stack() {
+            Ok(Some(stack)) => format!(
                 "nothing new - {} ready to land",
                 pluralize(stack.count, "save")
             ),
-            None => "nothing to save".to_string(),
+            Ok(None) => "nothing to save".to_string(),
+            // Only the count is missing, and a command with nothing to do
+            // must not fail for it: saves at the edge of a shallow clone
+            // cannot be counted, and `kt land` explains why when asked.
+            Err(_) => "nothing new".to_string(),
         };
-        println!("{} {}", "·".dimmed(), note.dimmed());
+        say!("{} {}", "·".dimmed(), note.dimmed());
         return Ok(());
     }
 
-    if !has_staged_changes(&status) {
-        execute_git(&["add", "-A"])?;
+    let staged_by_kite = !status.iter().any(StatusEntry::is_staged);
+    // What Kite stages it takes back when the save fails. Left staged, its
+    // own `add -A` would pass for a hand-picked selection, and the next `kt`
+    // would save only that stale subset. `add -A` also turns each `git add -N`
+    // mark into an ordinary staged file, and only the status from before it
+    // says which those were.
+    let marked: HashSet<&[u8]> = status
+        .iter()
+        .filter(|entry| entry.is_intent_to_add())
+        .map(|entry| entry.path)
+        .collect();
+    if staged_by_kite && let Err(error) = execute_git(&["add", "-A"]) {
+        // Git stages what it can before it refuses the rest, as it does for
+        // an untracked file outside a sparse checkout's directories.
+        let staged = if marked.is_empty() {
+            None
+        } else {
+            staged_paths().ok()
+        };
+        let _ = unstage_keeping_marks(&marked, staged.as_deref());
+        return Err(error);
     }
-    // Dirty submodule contents cannot be staged in the parent repository.
-    let staged = execute_git(&[
-        "diff",
-        "--cached",
-        "--name-only",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "-z",
-    ])?;
-    let saved_files = staged.split('\0').filter(|path| !path.is_empty()).count();
-    if saved_files == 0 {
+    let staged = staged_paths()?;
+    // Neither a submodule's uncommitted contents nor an edit outside a sparse
+    // checkout's directories is staged by `add -A`, and neither is an error.
+    if staged.is_empty() {
         anyhow::bail!(
-            "Nothing could be staged in this repository. Save changes inside modified submodules from their own directories."
+            "Nothing could be staged in this repository. Save changes inside a submodule from its own directory. In a sparse checkout, check out a directory with `git sparse-checkout add` to save changes in it."
         );
     }
 
     let msg = format!("{SAVE_PREFIX} {}", clock::now().strftime("%H:%M:%S"));
-    commit_git(&msg, Hooks::Skip)?;
+    if let Err(error) = commit_git(&msg, Hooks::Skip) {
+        if staged_by_kite {
+            let _ = unstage_keeping_marks(&marked, Some(&staged));
+        }
+        return Err(error);
+    }
 
-    println!(
+    say!(
         "{} {}",
         "·".dimmed(),
-        format!("saved {}", pluralize(saved_files, "file")).dimmed()
+        format!("saved {}", pluralize(staged.len(), "file")).dimmed()
     );
+    // `add -A` takes a repository inside the worktree as a pointer to its
+    // commit. Git says so on stderr, which a quiet save never shows. One the
+    // user staged was their decision.
+    if staged_by_kite {
+        for nested in staged.iter().filter(|staged| staged.new_gitlink) {
+            say!(
+                "{} `{}` is a Git repository of its own, so this save holds its commit, not its files. To change that, `kt undo`, then ignore it or `git submodule add` it.",
+                "!".yellow(),
+                visible(&String::from_utf8_lossy(&nested.path))
+            );
+        }
+    }
     Ok(())
 }
 
@@ -284,15 +329,31 @@ fn go(name: &str) -> Result<()> {
     if name.starts_with('-') {
         anyhow::bail!("Branch names cannot start with '-'.");
     }
+    // A valid ref name that Git then refuses to create a branch under.
+    if name == "HEAD" {
+        anyhow::bail!("Invalid branch name `HEAD`");
+    }
     execute_git(&["check-ref-format", &local_ref])
         .with_context(|| format!("Invalid branch name `{name}`"))?;
+
+    // Every path below moves `HEAD`. Saves made on a detached `HEAD` belong to
+    // no branch, and git's warning about leaving them behind goes to the
+    // stderr of a switch that succeeded, which nobody sees.
+    if let Head::Detached(sha) = head_position()?
+        && has_commits_no_ref_holds(&sha)?
+    {
+        anyhow::bail!(
+            "HEAD is detached at {} with commits no branch holds, and `kt go` would leave them behind. Keep them with `git switch -c <name>`, then try again.",
+            short_sha(&sha)
+        );
+    }
+
     if check_ref(&local_ref).is_some() {
         execute_git(&["switch", "--", name])?;
-        println!("{} Switched to {}", "✓".green(), name.bold());
+        say!("{} Switched to {}", "✓".green(), name.bold());
         return Ok(());
     }
 
-    let remote_ref = format!("refs/remotes/origin/{name}");
     let has_remote = has_remote();
     let base_remote = base_remote()?;
 
@@ -302,46 +363,123 @@ fn go(name: &str) -> Result<()> {
             remotes.push(&base_remote);
         }
         for remote in remotes {
-            let spinner = Spinner::start(format!("Checking {remote}"));
-            let fetched = execute_git(&["fetch", remote]);
+            let spinner = Spinner::still(format!("Checking {remote}"));
+            // Never pruned, whatever `fetch.prune` says: a tracking ref left
+            // by a branch deleted on origin can hold the only copy of its
+            // commits, and the check below has to see it.
+            let fetched = execute_git(&["fetch", "--no-prune", remote]);
             spinner.stop();
-            fetched.with_context(|| format!("Could not fetch {remote}. No branch was created."))?;
+            fetched
+                .with_context(|| format!("Could not fetch {remote}, so no branch was created"))?;
+        }
+
+        // A branch that exists only on origin is someone's work in progress -
+        // possibly your own from another machine. Branching off the default
+        // branch instead would silently create a divergent branch with the
+        // same name, and the next `kt publish` would overwrite theirs.
+        //
+        // The fetch above has already said that origin has no such branch
+        // when it brings every branch and left no tracking ref. Origin is
+        // asked again only where that proves nothing: a narrowed refspec
+        // never brings the branch, and a tracking ref outlives a branch
+        // deleted on origin.
+        let tracked = check_ref(&format!("refs/remotes/origin/{name}"));
+        let on_origin = if tracked.is_none() && origin_fetches_every_branch() {
+            None
+        } else {
+            let spinner = Spinner::still("Checking origin");
+            let asked = origin_branch_tip(name);
+            spinner.stop();
+            asked.with_context(|| {
+                format!("Could not ask origin about `{name}`, so no branch was created")
+            })?
+        };
+        if let Some(tip) = on_origin {
+            return adopt_origin_branch(name, &tip);
+        }
+        // Origin has no such branch, yet a tracking ref of that name is
+        // here: usually left by a branch deleted on origin, sometimes put
+        // there by the user's own refspec. Its commits may be merged or may
+        // exist nowhere else, and Kite cannot tell which, so it neither
+        // resumes them nor drops the ref.
+        if let Some(leftover) = tracked {
+            anyhow::bail!(
+                "origin has no branch `{name}`, but this clone has `origin/{name}` at {}. To continue from it, run `git switch -c {name} origin/{name}`. If it is left over from a branch deleted on origin and you want a fresh start, run `git branch -dr origin/{name}`, then `kt go {name}` again.",
+                short_sha(&leftover)
+            );
         }
     }
 
-    // A branch that exists only on origin is someone's work in progress —
-    // possibly your own from another machine. Branching off the default branch
-    // instead would silently create a divergent branch with the same name, and
-    // the next `kt publish` would overwrite theirs.
-    if has_remote && check_ref(&remote_ref).is_some() {
-        execute_git(&["switch", "-c", name, "--track", &remote_ref])?;
-        println!(
-            "{} Switched to {} {}",
-            "✓".green(),
-            name.bold(),
-            "tracking origin".dimmed()
-        );
-        return Ok(());
-    }
-
-    let default_branch = get_default_branch(has_remote.then_some(base_remote.as_str()))?;
-    let remote_base = format!("refs/remotes/{base_remote}/{default_branch}");
-    let base = if has_remote && check_ref(&remote_base).is_some() {
-        remote_base
-    } else {
-        format!("refs/heads/{default_branch}")
+    // The default branch, and its tracking ref when this clone has one.
+    let default_base = || -> Result<(String, Option<String>)> {
+        let default_branch = get_default_branch(has_remote.then_some(base_remote.as_str()))?;
+        let tracking = format!("refs/remotes/{base_remote}/{default_branch}");
+        let tracked = has_remote && check_ref(&tracking).is_some();
+        Ok((default_branch, tracked.then_some(tracking)))
     };
+    let mut start = default_base()?;
+    // A default branch renamed on the remote leaves the recorded `HEAD` on
+    // the old name, and a fetch does not correct it. Once the old branch is
+    // pruned here the record names nothing, and only then is the remote
+    // asked: asking for every new branch would cost a round trip each time
+    // for something that happens once in a repository's life. Best effort,
+    // since the local branch below is still there to start from.
+    if has_remote && start.1.is_none() && recorded_default_branch(&base_remote).is_some() {
+        let spinner = Spinner::still(format!("Checking {base_remote}"));
+        let _ = execute_git(&["remote", "set-head", &base_remote, "--auto"]);
+        spinner.stop();
+        start = default_base()?;
+    }
+    let (default_branch, tracking) = start;
+    let base = tracking.unwrap_or_else(|| format!("refs/heads/{default_branch}"));
     execute_git(&["switch", "--no-track", "-c", name, &base])?;
     let base_name = base
         .strip_prefix("refs/remotes/")
         .or_else(|| base.strip_prefix("refs/heads/"))
         .unwrap_or(&base);
 
-    println!(
+    say!(
         "{} Created {} {}",
         "✓".green(),
         name.bold(),
         format!("from {base_name}").dimmed()
+    );
+    Ok(())
+}
+
+/// Checks out a branch origin has at `tip` and this repository does not.
+fn adopt_origin_branch(name: &str, tip: &str) -> Result<()> {
+    let remote_ref = format!("refs/remotes/origin/{name}");
+    // A single-branch or shallow clone fetches only its own branch, so the
+    // fetch of origin did not bring this one. Fetching it by name leaves the
+    // refspecs as the user set them; `kt publish` records the upstream on its
+    // first push.
+    if check_ref(&remote_ref).as_deref() != Some(tip) {
+        let spinner = Spinner::still(format!("Fetching {name}"));
+        let fetched = execute_git(&["fetch", "origin", &format!("refs/heads/{name}")]);
+        spinner.stop();
+        fetched.with_context(|| {
+            format!("Could not fetch `{name}` from origin, so no branch was created")
+        })?;
+    }
+    execute_git(&["switch", "--no-track", "-c", name, tip])?;
+
+    // Tracking is set once the switch is done. Git tracks only a ref its
+    // fetch refspec covers, which a tracking ref left from before `git remote
+    // set-branches` is not, and a `switch --track` refused for that has
+    // already put the branch's files in the index of the branch it stayed on.
+    let tracking =
+        execute_git(&["branch", &format!("--set-upstream-to={remote_ref}"), name]).is_ok();
+    let source = if tracking {
+        "tracking origin"
+    } else {
+        "from origin"
+    };
+    say!(
+        "{} Switched to {} {}",
+        "✓".green(),
+        name.bold(),
+        source.dimmed()
     );
     Ok(())
 }
@@ -450,7 +588,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Save changes inside modified submodules")
+                .contains("Save changes inside a submodule from its own directory")
         );
         assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), before);
 
@@ -464,6 +602,120 @@ mod tests {
             std::fs::read_to_string(repo.path.join("nested/tracked.txt")).unwrap(),
             "inner work\n"
         );
+    }
+
+    /// Unstaging Kite's `add -A` after a failed commit also clears the marks
+    /// `git add -N` made, and without them `git diff` no longer shows the files.
+    #[test]
+    fn a_failed_save_keeps_intent_to_add_marks() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let status = || git(&repo.path, &["status", "--porcelain"]);
+        git(&repo.path, &["config", "gpg.program", "false"]);
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        write_file(&repo.path, "new.txt", "draft\n");
+        write_file(&repo.path, "unmarked.txt", "left alone\n");
+        git(&repo.path, &["add", "-N", "new.txt"]);
+        assert_eq!(status(), " A new.txt\n?? unmarked.txt\n");
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(status(), " A new.txt\n?? unmarked.txt\n");
+
+        // A file moved by hand and marked is listed as a rename, with nothing
+        // shown as added.
+        git(&repo.path, &["reset", "-q"]);
+        std::fs::remove_file(repo.path.join("new.txt")).unwrap();
+        std::fs::rename(repo.path.join("tracked.txt"), repo.path.join("moved.txt")).unwrap();
+        git(&repo.path, &["add", "-N", "moved.txt"]);
+        let moved = " R tracked.txt -> moved.txt\n?? unmarked.txt\n";
+        assert_eq!(status(), moved);
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(status(), moved);
+    }
+
+    /// A new file inside what `HEAD` holds as a file gets in the way of the
+    /// reset that keeps marks: the deletion stays staged, and the retry then
+    /// saves that deletion alone.
+    #[test]
+    fn a_failed_save_beside_a_mark_unstages_a_file_replaced_by_a_directory() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let status = || git(&repo.path, &["status", "--porcelain"]);
+        git(&repo.path, &["config", "gpg.program", "false"]);
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        std::fs::remove_file(repo.path.join("tracked.txt")).unwrap();
+        write_file(&repo.path, "tracked.txt/inside.txt", "now a directory\n");
+        write_file(&repo.path, "new.txt", "draft\n");
+        git(&repo.path, &["add", "-N", "new.txt"]);
+        assert_eq!(status(), " A new.txt\n D tracked.txt\n");
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(status(), " A new.txt\n D tracked.txt\n");
+
+        git(&repo.path, &["config", "commit.gpgsign", "false"]);
+        run_save_in_repo(&repo.path).expect("the retry should save everything");
+        assert_eq!(status(), "");
+    }
+
+    /// Git stages what it can before refusing the rest. Left in the index,
+    /// that part would pass for a hand-picked selection on the next `kt`.
+    #[test]
+    fn a_save_git_refuses_to_stage_in_full_leaves_nothing_staged() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let status = || git(&repo.path, &["status", "--porcelain"]);
+        write_file(&repo.path, "kept/one.txt", "one\n");
+        write_file(&repo.path, "left-out/one.txt", "one\n");
+        git(&repo.path, &["add", "-A"]);
+        git(&repo.path, &["commit", "-m", "chore: add directories"]);
+        git(&repo.path, &["sparse-checkout", "set", "--cone", "kept"]);
+        write_file(&repo.path, "kept/one.txt", "edited\n");
+        write_file(&repo.path, "kept/loose.txt", "untracked\n");
+        write_file(&repo.path, "kept/new.txt", "marked\n");
+        git(&repo.path, &["add", "-N", "kept/new.txt"]);
+        // Outside the directories the checkout holds, where Git adds nothing
+        // unless told to.
+        write_file(&repo.path, "left-out/new.txt", "new\n");
+        let before = status();
+
+        let error = run_save_in_repo(&repo.path).expect_err("Git will not add the file");
+        assert!(
+            format!("{error:#}").contains("left-out/new.txt"),
+            "{error:#}"
+        );
+        assert_eq!(status(), before);
+    }
+
+    /// Kite's own `add -A` is not a selection. Left in the index by a commit
+    /// that failed, it would make the retry save a stale subset and report it
+    /// as the whole.
+    #[test]
+    fn a_failed_save_unstages_only_what_kite_staged() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let staged = || git(&repo.path, &["diff", "--cached", "--name-only"]);
+        git(&repo.path, &["config", "gpg.program", "false"]);
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        write_file(&repo.path, "tracked.txt", "first attempt\n");
+        write_file(&repo.path, "new.txt", "first attempt\n");
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(staged(), "");
+
+        git(&repo.path, &["config", "commit.gpgsign", "false"]);
+        write_file(&repo.path, "tracked.txt", "newer edit\n");
+        write_file(&repo.path, "later.txt", "added since\n");
+        run_save_in_repo(&repo.path).expect("the retry should save everything");
+        assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
+
+        // A selection the user staged is theirs to keep, even after a failure.
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        write_file(&repo.path, "tracked.txt", "chosen\n");
+        write_file(&repo.path, "other.txt", "left out\n");
+        git(&repo.path, &["add", "tracked.txt"]);
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(staged(), "tracked.txt\n");
     }
 
     #[test]
@@ -536,6 +788,9 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("check-ref-format"), "{rendered}");
+
+        let error = run_go_in_repo(&repo.path, "HEAD").expect_err("Git has no branch `HEAD`");
+        assert!(format!("{error:#}").contains("Invalid branch name `HEAD`"));
     }
 
     #[test]
@@ -591,6 +846,13 @@ mod tests {
         let _lock = acquire_cwd_lock();
         let (repo, _remote) = crate::test_support::init_repo_with_remote_branch("release/stable");
         git(&repo.path, &["fetch", "origin"]);
+        // Recorded here only: the remote's own `HEAD` names another branch.
+        // A base the user chose this way must survive `kt go`. Git's default
+        // keeps it; `followRemoteHEAD = always` would have Git overwrite it.
+        git(
+            &repo.path,
+            &["config", "remote.origin.followRemoteHEAD", "create"],
+        );
         git(
             &repo.path,
             &[
@@ -602,6 +864,11 @@ mod tests {
 
         run_go_in_repo(&repo.path, "new-work")
             .expect("the complete default branch name must resolve");
+
+        assert_eq!(
+            git(&repo.path, &["symbolic-ref", "refs/remotes/origin/HEAD"]).trim(),
+            "refs/remotes/origin/release/stable"
+        );
 
         assert_eq!(
             git(&repo.path, &["rev-parse", "HEAD"]),
@@ -654,6 +921,163 @@ mod tests {
             git(&repo.path, &["log", "-1", "--format=%s"]).trim(),
             "feat: parent moved on"
         );
+    }
+
+    /// A single-branch or shallow clone fetches only its own branch, so no
+    /// tracking ref ever says what else origin has.
+    #[test]
+    fn go_adopts_an_origin_branch_the_clone_does_not_fetch() {
+        let _lock = acquire_cwd_lock();
+        let (repo, _remote) = crate::test_support::init_repo_with_remote_branch("teammate-work");
+        let default_branch = git(&repo.path, &["branch", "--show-current"]);
+        git(
+            &repo.path,
+            &["remote", "set-branches", "origin", default_branch.trim()],
+        );
+        let refspec = git(&repo.path, &["config", "--get-all", "remote.origin.fetch"]);
+
+        run_go_in_repo(&repo.path, "teammate-work").expect("go should adopt the remote branch");
+
+        assert_eq!(
+            git(&repo.path, &["branch", "--show-current"]).trim(),
+            "teammate-work"
+        );
+        assert_eq!(
+            git(&repo.path, &["log", "-1", "--format=%s"]).trim(),
+            "feat: teammate work"
+        );
+        assert_eq!(
+            git(&repo.path, &["config", "--get-all", "remote.origin.fetch"]),
+            refspec,
+            "the user's refspecs are theirs"
+        );
+
+        // A tracking ref left from before the refspec was narrowed cannot be
+        // tracked either, and Git refuses that only after switching files.
+        git(&repo.path, &["switch", "-q", default_branch.trim()]);
+        git(&repo.path, &["branch", "-q", "-D", "teammate-work"]);
+        git(
+            &repo.path,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "teammate-work:refs/remotes/origin/teammate-work",
+            ],
+        );
+        run_go_in_repo(&repo.path, "teammate-work").expect("go should adopt the remote branch");
+        assert_eq!(
+            git(&repo.path, &["branch", "--show-current"]).trim(),
+            "teammate-work"
+        );
+        assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
+    }
+
+    /// A tracking ref outlives its branch on origin until a fetch prunes it,
+    /// so it cannot say the branch is there. Starting from it would revive
+    /// merged work, and dropping it could discard the only copy of unmerged
+    /// work.
+    #[test]
+    fn go_neither_resumes_nor_drops_a_branch_deleted_on_origin() {
+        let _lock = acquire_cwd_lock();
+        let (repo, remote) = crate::test_support::init_repo_with_remote_branch("feature-x");
+        let start = git(&repo.path, &["rev-parse", "HEAD"]);
+        // The user's own fetches prune; the one `kt go` runs must not.
+        git(&repo.path, &["config", "remote.origin.prune", "true"]);
+        git(&repo.path, &["fetch", "-q", "origin"]);
+        let leftover = git(&repo.path, &["rev-parse", "refs/remotes/origin/feature-x"]);
+        git(&remote.path, &["update-ref", "-d", "refs/heads/feature-x"]);
+
+        let error = run_go_in_repo(&repo.path, "feature-x")
+            .expect_err("the leftover commits may be merged or the only copy");
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("git switch -c feature-x origin/feature-x"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("git branch -dr origin/feature-x"),
+            "{rendered}"
+        );
+        assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), start);
+        assert_eq!(
+            git(&repo.path, &["rev-parse", "refs/remotes/origin/feature-x"]),
+            leftover
+        );
+        assert_eq!(git(&repo.path, &["branch", "--list", "feature-x"]), "");
+    }
+
+    /// A default branch renamed on origin leaves the recorded `origin/HEAD`
+    /// naming the old one, and a plain fetch never corrects it. Once the old
+    /// branch has been pruned here, the record names nothing, and Kite reads
+    /// the default again rather than fall back to a stale local branch.
+    #[test]
+    fn go_follows_a_renamed_default_branch_once_the_old_one_is_pruned() {
+        let _lock = acquire_cwd_lock();
+        let (repo, remote) = crate::test_support::init_repo_with_remote_branch("renamed");
+        let old = git(&repo.path, &["branch", "--show-current"]);
+        git(&repo.path, &["fetch", "-q", "origin"]);
+        git(&repo.path, &["remote", "set-head", "origin", old.trim()]);
+        git(
+            &remote.path,
+            &["symbolic-ref", "HEAD", "refs/heads/renamed"],
+        );
+        git(
+            &remote.path,
+            &["update-ref", "-d", &format!("refs/heads/{}", old.trim())],
+        );
+        git(&repo.path, &["fetch", "-q", "--prune", "origin"]);
+
+        run_go_in_repo(&repo.path, "new-work").expect("go should branch from the new default");
+
+        assert_eq!(
+            git(&repo.path, &["rev-parse", "HEAD"]),
+            git(&remote.path, &["rev-parse", "refs/heads/renamed"])
+        );
+    }
+
+    /// The README invites saving on a detached `HEAD`, where only the reflog
+    /// holds the saves. Git's warning about leaving them behind goes to the
+    /// stderr of a switch nobody sees.
+    #[test]
+    fn go_refuses_to_leave_detached_saves_behind() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let default_branch = git(&repo.path, &["branch", "--show-current"]);
+        let default_branch = default_branch.trim();
+        git(&repo.path, &["checkout", "-q", "--detach"]);
+        write_file(&repo.path, "tracked.txt", "detached work\n");
+        run_save_in_repo(&repo.path).expect("a detached HEAD can be saved");
+        let saved = git(&repo.path, &["rev-parse", "HEAD"]);
+
+        // Both a new branch and an existing one would move off the save.
+        for name in ["my-feature", default_branch] {
+            let error = run_go_in_repo(&repo.path, name).expect_err("the save would be stranded");
+            assert!(format!("{error:#}").contains("git switch -c"), "{error:#}");
+            assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), saved);
+        }
+        assert_eq!(
+            git(&repo.path, &["for-each-ref", "refs/heads/my-feature"]),
+            ""
+        );
+
+        // A detached commit that a branch already holds strands nothing.
+        git(&repo.path, &["checkout", "-q", "--detach", default_branch]);
+        run_go_in_repo(&repo.path, default_branch).expect("nothing would be left behind");
+    }
+
+    #[test]
+    fn go_before_the_first_commit_says_what_is_missing() {
+        let _lock = acquire_cwd_lock();
+        let repo = TempDir::new("kite-test-unborn");
+        crate::test_support::init_isolated_repo(&repo.path);
+
+        let error = run_go_in_repo(&repo.path, "feature").expect_err("there is nothing to branch");
+
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("No commits yet"), "{rendered}");
+        assert!(!rendered.contains("ambiguous argument"), "{rendered}");
     }
 
     #[test]

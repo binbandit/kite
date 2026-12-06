@@ -9,12 +9,11 @@ use serde::Deserialize;
 use std::collections::HashSet;
 
 use super::{
-    FALLBACK_COMMIT_MESSAGE, MAX_SYNTHESIS_ATTEMPTS, commit_subject, message_rules,
-    sanitize_commit_message, validate_new_subjects,
+    FALLBACK_COMMIT_MESSAGE, MAX_SYNTHESIS_ATTEMPTS, message_rules, sanitize_commit_message,
+    usable_commit_message, validate_new_subjects,
 };
 use crate::ai::{self, extract_json_block};
 use crate::diff::{ChangedFiles, MAX_DIFF_BYTES, fair_shares};
-use crate::git::is_save_subject;
 
 const MESSAGES_PROMPT: &str = concat!(
     r#"Write one commit message for each supplied save. Each save lands as its own commit, in the order given, with exactly the changes shown.
@@ -47,6 +46,7 @@ struct SaveMessagesEnvelope {
 
 /// One message per entry of `saves`, in order. A reply that never validates
 /// is repaired: a missing or unusable message becomes a visible fallback.
+/// A reply describing none of the saves has nothing to repair and is an error.
 pub(crate) async fn describe_saves(
     saves: &[ChangedFiles],
     examples: &[String],
@@ -69,6 +69,15 @@ pub(crate) async fn describe_saves(
         "Return corrected JSON with exactly one message for every save id, each describing that save's own changes.",
     )
     .await?;
+    // With no save described there is nothing to repair: every commit would
+    // carry the fallback message as if the AI had planned it.
+    let save_ids = 1..=saves.len();
+    let describes = |entry: &SaveMessage| {
+        save_ids.contains(&entry.id) && usable_commit_message(&entry.message).is_some()
+    };
+    if !reply.iter().any(describes) {
+        anyhow::bail!("The AI reply described none of the saves");
+    }
     Ok(messages_in_order(reply, saves.len()))
 }
 
@@ -145,9 +154,7 @@ fn validate_messages(reply: &[SaveMessage], count: usize) -> Result<()> {
             problems.push(format!("unknown save id {}", entry.id));
         } else if !seen.insert(entry.id) {
             problems.push(format!("duplicate save id {}", entry.id));
-        } else if commit_subject(&entry.message).is_empty()
-            || is_save_subject(commit_subject(&entry.message))
-        {
+        } else if usable_commit_message(&entry.message).is_none() {
             problems.push(format!(
                 "save id {} has a blank or save-like message",
                 entry.id
@@ -286,6 +293,11 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("missing save ids: 2"), "{rendered}");
+
+        // Git joins the first paragraph, so it reports this subject as a save.
+        let error = validate_messages(&[message(1, "[kite]\nsave 12:00:00")], 1)
+            .expect_err("a save subject split over two lines is still one");
+        assert!(format!("{error:#}").contains("save id 1 has a blank or save-like message"));
 
         // The fallback itself is a legitimate message, not a rejected one.
         validate_messages(&[message(1, "chore: update")], 1).expect("chore: update is fine");

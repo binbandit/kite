@@ -13,13 +13,20 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 .github/scripts/test_prepare_release.py
+node --test .github/tests/tidy-pullfrog-reviews.test.cjs
 ```
+
+The last two lines test the release and review-cleanup automation and need Python 3 and Node.js.
 
 Use a disposable Git repository when trying commands that save, land, or undo. The compiled program is `target/debug/kt`. The test suite creates temporary repositories, local remotes, and fake AI/GitHub responses; it needs no account credentials or live AI calls.
 
 ## Daily releases
 
-The daily and manually dispatched release checks publish a new release only when Rust-related files differ from the previous release tag. These include `src/`, `tests/`, `benches/`, `examples/`, `crates/`, Rust files (`*.rs`), Cargo manifests and lockfiles, `.cargo/`, and the root Rust toolchain configuration. Changes under `.github/` never qualify. Documentation-only changes and fully reverted Rust changes skip release builds and publishing. Retrying an existing release tag still uses its pinned source to finish publishing.
+The daily and manually dispatched release checks publish a new release only when Rust-related files differ from the source of the previous release. These include `src/`, `tests/`, `benches/`, `examples/`, `crates/`, Rust files (`*.rs`), Cargo manifests and lockfiles, `.cargo/`, and the root Rust toolchain configuration. Changes under `.github/` never qualify. Documentation-only changes and fully reverted Rust changes skip release builds and publishing.
+
+A release never writes to the default branch, which only takes changes through pull requests. The release commit holds the new version in `Cargo.toml` and `Cargo.lock` and the new `CHANGELOG.md` section. It sits on top of the tested commit and is reachable only through its calendar tag (`YYYY.MM.DD`). The version and `CHANGELOG.md` on the default branch are therefore not updated by releases: `CHANGELOG.md` there stops at 2026.09.25, the last release committed to it. When looking for the previous release, later runs consider only tags on these release commits and skip a calendar tag made by hand. The complete changelog is in the newest release tag (`git show <tag>:CHANGELOG.md`), and each GitHub release carries its own notes.
+
+If publishing fails after the release tag was pushed, finish it with "Re-run failed jobs" on that run, while its build artifacts are kept (seven days) and no newer calendar tag exists, or with a new run on the same UTC day. Both publish the tag's pinned source. Later runs treat the tag as the previous release and do not return to it, and a run that finds a newer calendar tag stops instead of publishing older source after it. A run whose release is already published stops too, so finishing a release both ways leaves the published one untouched, and so does a run that cannot find out because the lookup failed.
 
 ## Find the code
 
@@ -46,6 +53,7 @@ The daily and manually dispatched release checks publish a new release only when
 | `src/ui.rs` | Terminal prompts, progress, and shared messages |
 | `tests/` | Tests that run the actual CLI against disposable repositories |
 | `.github/scripts/` | Release metadata preparation and its tests |
+| `.github/tests/` | Tests for the Pullfrog review cleanup workflow |
 
 Focused tests usually live beside the code. Landing's larger test collection is in `src/land/tests.rs`, with lands that follow history in `src/land/history_tests.rs`. Shared unit-test repository helpers live in `src/test_support.rs`.
 
@@ -55,7 +63,7 @@ For a bug, first reproduce the user's sequence with the CLI and inspect the resu
 
 The important promises are concrete:
 
-- A failed hook returns users to their original branch or detached commit with every save intact. Keep hook edits so users can save and retry.
+- A failed hook returns users to their original branch or detached commit with every save intact. A land in the user's checkout keeps the hook's edits so users can save and retry; a land built in a private checkout discards them with it.
 - Landing preserves the saved file tree except for changes committed by successful hooks to the current group's files. A land that follows history also ends every window on its last save's tree, and builds it in a private checkout rather than the user's files. Check staging before and after hooks so another group's files cannot slip in. AI suggests messages and file groups; Git state and file coverage stay under program control.
 - Record recovery information before changing history or stashing work. A crash must leave enough information for `kt undo`.
 - Ref changes use the expected old commit. New work from another process or person must survive.

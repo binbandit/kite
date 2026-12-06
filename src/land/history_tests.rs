@@ -92,7 +92,9 @@ fn plan_windows(
 }
 
 fn land_windows_in_repo(repo: &Path, base: &KiteBase, windows: &[WindowPlan]) -> Result<()> {
-    with_repo_cwd(repo, || execute_windowed_land(base, windows, Hooks::Run))
+    with_repo_cwd(repo, || {
+        execute_windowed_land(base, windows, &[], Hooks::Run)
+    })
 }
 
 fn tree(repo: &Path, revision: &str) -> String {
@@ -361,6 +363,37 @@ fn a_hook_rejecting_a_middle_window_puts_everything_back() {
     assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
     assert_no_private_checkouts(&repo.path);
     assert!(with_repo_cwd(&repo.path, recovery_blocks_commands).is_ok_and(|blocked| !blocked));
+}
+
+/// A rejecting hook's edits are made to the private checkout's copy of a
+/// window's files, not to the user's files, which hold the last save. They are
+/// discarded with the checkout, where a land in the user's checkout keeps them.
+#[cfg(unix)]
+#[test]
+fn a_rejecting_hooks_edits_are_discarded_with_the_private_checkout() {
+    let _lock = acquire_cwd_lock();
+    let repo = init_repo();
+    let saves = make_saves(&repo.path, 4);
+    install_pre_commit_hook(
+        &repo.path,
+        "#!/bin/sh\nprintf 'reformatted by a hook\\n' > src/module_1.rs\nexit 1\n",
+    );
+
+    let scope = collect_land_scope_in_repo(&repo.path, false)
+        .unwrap()
+        .unwrap();
+    let windows = plan_windows(&repo.path, &scope.base, &saves, &[0..2, 2..4]);
+    let error = land_windows_in_repo(&repo.path, &scope.base, &windows)
+        .expect_err("the hook rejects the first window");
+
+    let rendered = format!("{error:#}");
+    assert!(rendered.contains("Could not land saves 1-2"), "{rendered}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("src/module_1.rs")).unwrap(),
+        "// revision 1\n"
+    );
+    assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
+    assert_no_private_checkouts(&repo.path);
 }
 
 #[test]
