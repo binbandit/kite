@@ -4,7 +4,7 @@
 //! The old commits remain reachable until the corresponding transition finishes.
 
 use crate::clock;
-use crate::git::{check_ref, execute_git, execute_git_with};
+use crate::git::{check_ref, execute_git, execute_git_with, local_config_may_hold};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -188,10 +188,14 @@ pub(super) struct LegacyMarkerConfig {
 }
 
 impl LegacyMarkerConfig {
-    /// Every key in one `git config` call: each command checks for a legacy
-    /// marker, and almost no repository has one.
+    /// Every key in one `git config` call, and none at all when the config
+    /// file has no `kite` section: each command checks for a legacy marker,
+    /// and almost no repository has one.
     pub(super) fn read() -> Self {
         let mut config = Self::default();
+        if !local_config_may_hold("kite") {
+            return config;
+        }
         // No matching key exits non-zero, which just means no marker.
         let Ok(listed) = execute_git(&[
             "config",
@@ -231,7 +235,7 @@ pub(super) fn read_atomic_land_record() -> Result<Option<(String, AtomicLandPhas
     let output = execute_git_with(
         &["cat-file", "--batch"],
         &[],
-        Some(&format!("{LAND_STATE_REF}\n")),
+        Some(format!("{LAND_STATE_REF}\n").as_bytes()),
     )
     .context("Could not read Kite's atomic land marker")?;
     let (header, json) = output.split_once('\n').unwrap_or((&output, ""));
@@ -521,7 +525,11 @@ pub(super) enum RefEdit {
 
 pub(super) fn write_land_record(record: &AtomicLandRecord) -> Result<String> {
     let json = serde_json::to_string(record).context("Could not serialize Kite's land marker")?;
-    let oid = execute_git_with(&["hash-object", "-w", "--stdin"], &[], Some(&json))?;
+    let oid = execute_git_with(
+        &["hash-object", "-w", "--stdin"],
+        &[],
+        Some(json.as_bytes()),
+    )?;
     let oid = oid.trim();
     if oid.is_empty() {
         anyhow::bail!("Git did not return an object id for Kite's land marker");
@@ -545,7 +553,7 @@ pub(super) fn commit_ref_transaction(edits: &[RefEdit]) -> Result<()> {
         }
     }
     input.push_str("prepare\ncommit\n");
-    execute_git_with(&["update-ref", "--stdin"], &[], Some(&input)).map(|_| ())
+    execute_git_with(&["update-ref", "--stdin"], &[], Some(input.as_bytes())).map(|_| ())
 }
 
 pub(super) fn restore_previous_marker(transaction: &LandTransaction) -> Result<()> {
@@ -617,8 +625,10 @@ pub(super) fn restore_previous_marker(transaction: &LandTransaction) -> Result<(
     commit_ref_transaction(&edits)
 }
 
-/// Best effort, in one call. Git refuses when the section does not exist,
-/// which is the usual case.
+/// Best effort, in one call, and in none when the config file has no `kite`
+/// section, which is the usual case.
 pub(super) fn clear_legacy_marker_config() {
-    let _ = execute_git(&["config", "--local", "--remove-section", "kite.preland"]);
+    if local_config_may_hold("kite") {
+        let _ = execute_git(&["config", "--local", "--remove-section", "kite.preland"]);
+    }
 }

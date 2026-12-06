@@ -15,7 +15,10 @@ const MEMBER_POLL: Duration = Duration::from_millis(50);
 /// How a stopped agent ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stop {
-    /// It exited when asked.
+    /// Nothing of it was running any more, so nothing was stopped.
+    AlreadyGone,
+    /// It exited when asked. Windows has no way to ask.
+    #[cfg(unix)]
     Exited,
     /// It had to be killed, so it could not restore the terminal itself.
     Killed,
@@ -106,12 +109,12 @@ mod platform {
         /// can restore the screen, and kills the group after `grace`.
         pub(crate) async fn stop(&mut self, grace: Duration) -> Result<Stop> {
             // An agent that quit may have left nothing running, and a group
-            // with no members must not be signalled.
-            if !group_alive(self.group) {
+            // with no members must not be signalled. The last of them can
+            // also exit just before the signal, which then reaches nothing.
+            if !group_alive(self.group) || !self.signal(libc::SIGTERM) {
                 self.ended = true;
-                return Ok(Stop::Exited);
+                return Ok(Stop::AlreadyGone);
             }
-            self.signal(libc::SIGTERM);
             // A suspended agent only sees SIGTERM once it is continued.
             self.signal(libc::SIGCONT);
             if time::timeout(grace, self.exit()).await.is_ok() {
@@ -143,12 +146,11 @@ mod platform {
             Ok(())
         }
 
-        fn signal(&self, signal: libc::c_int) {
-            if !self.ended {
-                // SAFETY: `kill` only sends a signal. The group cannot be
-                // reused while it has members, and `ended` is set once it has none.
-                unsafe { libc::kill(-self.group, signal) };
-            }
+        /// Whether `signal` reached a process in the agent's group.
+        fn signal(&self, signal: libc::c_int) -> bool {
+            // SAFETY: `kill` only sends a signal. The group cannot be reused
+            // while it has members, and `ended` is set once it has none.
+            !self.ended && unsafe { libc::kill(-self.group, signal) } == 0
         }
 
         /// When the agent is suspended, as with Ctrl-Z, suspends Kite's own
@@ -409,7 +411,7 @@ mod platform {
         /// agent and everything it started are terminated straight away.
         pub(crate) async fn stop(&mut self, _grace: Duration) -> Result<Stop> {
             if !self.job.has_processes() {
-                return Ok(Stop::Exited);
+                return Ok(Stop::AlreadyGone);
             }
             self.job.terminate();
             self.wait().await?;

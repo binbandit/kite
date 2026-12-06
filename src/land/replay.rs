@@ -234,7 +234,7 @@ fn apply_entries(tree: &str, entries: &HashMap<String, String>) -> Result<String
         execute_git_with(
             &["update-index", "-z", "--index-info"],
             &env,
-            Some(&records),
+            Some(records.as_bytes()),
         )?;
         Ok(execute_git_with(&["write-tree"], &env, None)?
             .trim()

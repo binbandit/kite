@@ -23,7 +23,7 @@ use crate::diff::ChangedFiles;
 use crate::git::{
     Head, Hooks, KiteBase, branch_to_publish, changed_paths, check_ref, current_worktree_key,
     ensure_no_git_operation, execute_git, has_head_commit, has_remote, has_unmerged_paths,
-    head_position, kite_save_stack, repo_root, saved_changes,
+    head_position, kite_save_stack, repo_root, saved_changes, sparse_checkout_may_apply,
 };
 use crate::synth::{CommitGroup, normalize_groups, sanitize_commit_message, synthesize_groups};
 use crate::ui::{
@@ -149,7 +149,16 @@ pub(crate) async fn land(options: LandOptions) -> Result<()> {
     // while the plan is drafted and reviewed, and a land that never happens
     // never touches it.
     let stashed = allow_dirty && stash::save()?;
-    let landed = plan.execute(&scope.base, hooks);
+    // In a sparse checkout the stash takes every file outside its directories
+    // out of the working tree, a saved one included, so a plan staged here is
+    // checked again. A refusal is a failed land: the stash is restored below.
+    let checked_out = match &plan {
+        LandPlan::Whole(_) if stashed && sparse_checkout_may_apply() => {
+            ensure_checked_out(scope.files.paths())
+        }
+        _ => Ok(()),
+    };
+    let landed = checked_out.and_then(|()| plan.execute(&scope.base, hooks));
     if stashed && let Err(restore_error) = stash::restore() {
         return Err(match landed {
             Ok(()) => restore_error.context("Landed, but your uncommitted work was not restored"),
@@ -401,17 +410,23 @@ fn execute_land(base: &KiteBase, commits: &[CommitGroup], hooks: Hooks) -> Resul
 /// index marks them as not checked out, and staging a saved entry replaces
 /// that mark, so the file would look deleted here from then on.
 fn ensure_checked_out(saved: &[String]) -> Result<()> {
-    if saved.is_empty() {
+    let root = repo_root()?;
+    // Only a saved file that is not on disk can be one, so the index is
+    // asked when there is such a file: one the saves deleted, as a rule.
+    let absent: HashSet<&str> = saved
+        .iter()
+        .map(String::as_str)
+        .filter(|path| root.join(path).symlink_metadata().is_err())
+        .collect();
+    if absent.is_empty() {
         return Ok(());
     }
-    let saved: HashSet<&str> = saved.iter().map(String::as_str).collect();
-    let root = repo_root()?;
     // `S` tags an entry the index marks as skipped in the working tree.
     let tagged = execute_git(&["ls-files", "-t", "-z"])?;
     let mut left_out = tagged
         .split('\0')
         .filter_map(|entry| entry.strip_prefix("S "))
-        .filter(|path| saved.contains(path) && root.join(path).symlink_metadata().is_err());
+        .filter(|path| absent.contains(path));
     let Some(first) = left_out.next() else {
         return Ok(());
     };

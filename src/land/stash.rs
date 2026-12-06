@@ -13,6 +13,7 @@ use super::state::unique_kite_ref;
 use crate::git::{
     check_ref, current_worktree_key, execute_git, execute_git_bytes, execute_git_from,
     execute_git_heeding, execute_git_with, git_error_lines, git_reported, head_position, repo_root,
+    sparse_checkout_may_apply,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -162,6 +163,13 @@ pub(super) fn restore() -> Result<bool> {
     }
     let applied = apply(&stash)?;
     let index_restored = matches!(applied, Applied::Exactly(_));
+    // Git's word for a complete restore is checked against the files.
+    let applied = match applied {
+        Applied::Exactly(_) | Applied::Unstaged(_) => {
+            left_out_of_sparse_checkout(&stash)?.map_or(applied, Applied::Partly)
+        }
+        partial => partial,
+    };
     let outcome = match applied {
         Applied::Refused(failure) => {
             return Err(failure.context(format!(
@@ -171,7 +179,7 @@ pub(super) fn restore() -> Result<bool> {
         }
         // Still a failure: some of the work is in the stash alone.
         Applied::Partly(failure) => Err(failure.context(format!(
-            "Git restored only part of your uncommitted work and then stopped. Take what is missing from the original, kept in stash {stash}, whose untracked files are in `{stash}^3`"
+            "Git restored only part of your uncommitted work. Take what is missing from the original, kept in stash {stash}, whose untracked files are in `{stash}^3`"
         ))),
         Applied::Exactly(left) => Ok(format!(
             "{} Restored your uncommitted work and staging.{} Backup retained in `git stash`: {stash}",
@@ -284,7 +292,7 @@ fn untrack_kept_files(stash: &str) -> Result<()> {
         execute_git_with(
             &["update-index", "--force-remove", "-z", "--stdin"],
             &[],
-            Some(&kept),
+            Some(kept.as_bytes()),
         )?;
     }
     Ok(())
@@ -306,7 +314,7 @@ enum Applied {
     Unstaged(Vec<String>),
     /// Merged into the files, with conflict markers where it did not fit.
     WithConflicts,
-    /// Some of it, before Git stopped for the reason given.
+    /// Some of it: Git stopped, or left work out, for the reason given.
     Partly(anyhow::Error),
     /// None of the tracked changes, so the same restore can be tried again
     /// later. Git may still have put the stash's untracked files back.
@@ -332,6 +340,43 @@ fn apply(stash: &str) -> Result<Applied> {
         return Ok(Applied::Unstaged(Vec::new()));
     };
     after_failed_apply(stash, &before, failure, Applied::Unstaged)
+}
+
+/// The failure when work the stash holds is not back on disk although Git
+/// reported none. A sparse checkout leaves out a file outside its
+/// directories: Git puts what was staged of it in the index, drops what was
+/// not, and says nothing. Looked for in the files, like every other partial
+/// restore, and only where Git has directories to leave out.
+fn left_out_of_sparse_checkout(stash: &str) -> Result<Option<anyhow::Error>> {
+    if !sparse_checkout_may_apply() {
+        return Ok(None);
+    }
+    let root = repo_root()?;
+    // Every file whose stashed content was not all staged, bar those the
+    // work had deleted.
+    let unstaged = execute_git_bytes(&[
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=d",
+        &format!("{stash}^2"),
+        stash,
+        "--",
+    ])?;
+    let missing: Vec<&str> = unstaged
+        .split(|&byte| byte == 0)
+        // A name that is not UTF-8 cannot be looked up reliably, and is not
+        // reported missing on a guess.
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .filter(|path| !path.is_empty() && root.join(path).symlink_metadata().is_err())
+        .collect();
+    Ok(missing.first().map(|first| {
+        anyhow::anyhow!(
+            "This sparse checkout leaves out {first:?}{}, and Git did not put back the changes there that were not staged. Check it out with `git sparse-checkout add` before taking them from the stash",
+            and_others(missing.len())
+        )
+    }))
 }
 
 /// Whether a line of Git's stderr reports something that failed. Its
@@ -525,7 +570,11 @@ fn untracked_copies(stash: &str) -> Result<Vec<(String, bool)>> {
         .collect();
     // A file that vanished since it was seen fails the whole call, and then
     // none of the batch counts as a copy.
-    if let Ok(hashed) = execute_git_with(&["hash-object", "--stdin-paths"], &[], Some(&paths)) {
+    if let Ok(hashed) = execute_git_with(
+        &["hash-object", "--stdin-paths"],
+        &[],
+        Some(paths.as_bytes()),
+    ) {
         for ((place, id), on_disk) in batch.iter().zip(hashed.lines()) {
             copies[*place].1 = on_disk == id;
         }

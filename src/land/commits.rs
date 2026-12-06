@@ -56,7 +56,11 @@ fn stage_saved(entries: &HashMap<String, String>, files: &[String]) -> Result<()
             .with_context(|| format!("{path:?} has no saved entry to stage"))?;
         records.push_str(record);
     }
-    execute_git_with(&["update-index", "-z", "--index-info"], &[], Some(&records))?;
+    execute_git_with(
+        &["update-index", "-z", "--index-info"],
+        &[],
+        Some(records.as_bytes()),
+    )?;
     // Entries written this way carry no file timestamps. Refresh them so
     // hooks comparing the index with the files see no phantom edits.
     let _ = execute_git(&["update-index", "-q", "--refresh"]);

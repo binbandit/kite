@@ -19,16 +19,17 @@ mod test_support;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use colored::*;
+use std::collections::HashSet;
 use std::io::Write;
 use std::process::ExitCode;
 
 use crate::babysit::{AgentFlags, Harness};
 use crate::git::{
-    Head, Hooks, SAVE_PREFIX, base_remote, check_ref, commit_git, ensure_no_git_operation,
-    execute_git, get_default_branch, has_commits_no_ref_holds, has_remote, has_staged_changes,
-    has_unmerged_paths, head_position, is_inside_git_repository, kite_save_stack,
+    Head, Hooks, SAVE_PREFIX, StatusEntry, base_remote, check_ref, commit_git,
+    ensure_no_git_operation, execute_git, execute_git_bytes, get_default_branch,
+    has_commits_no_ref_holds, has_remote, head_position, is_inside_git_repository, kite_save_stack,
     lock_current_worktree, origin_branch_tip, origin_fetches_every_branch, recorded_default_branch,
-    short_sha, staged_paths,
+    short_sha, staged_paths, status_entries, unstage_keeping_marks,
 };
 use crate::land::{
     Granularity, LandOptions, land, publish_current_branch, recovery_blocks_commands, undo,
@@ -225,25 +226,28 @@ fn block_on<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
 fn save() -> Result<()> {
     ensure_no_git_operation("kt")?;
 
-    let status = execute_git(&[
+    let status = execute_git_bytes(&[
         "status",
         "--porcelain",
+        "-z",
         "--ignore-submodules=none",
         // `add -A` takes untracked files whatever `status.showUntrackedFiles`
         // says, so they must count as something to save.
         "--untracked-files=normal",
     ])?;
 
+    let status = status_entries(&status);
+
     // Committing here would either fail with a wall of git hints or record the
     // conflict markers as if they were real content. An unfinished merge was
     // refused above, so these come from something like a conflicted stash pop.
-    if has_unmerged_paths(&status) {
+    if status.iter().any(StatusEntry::is_unmerged) {
         anyhow::bail!(
             "This repository has unresolved conflicts. Fix the conflicted files and `git add` them before saving."
         );
     }
 
-    if status.trim().is_empty() {
+    if status.is_empty() {
         let note = match kite_save_stack() {
             Ok(Some(stack)) => format!(
                 "nothing new - {} ready to land",
@@ -259,24 +263,41 @@ fn save() -> Result<()> {
         return Ok(());
     }
 
-    let staged_by_kite = !has_staged_changes(&status);
-    if staged_by_kite {
-        execute_git(&["add", "-A"])?;
+    let staged_by_kite = !status.iter().any(StatusEntry::is_staged);
+    // What Kite stages it takes back when the save fails. Left staged, its
+    // own `add -A` would pass for a hand-picked selection, and the next `kt`
+    // would save only that stale subset. `add -A` also turns each `git add -N`
+    // mark into an ordinary staged file, and only the status from before it
+    // says which those were.
+    let marked: HashSet<&[u8]> = status
+        .iter()
+        .filter(|entry| entry.is_intent_to_add())
+        .map(|entry| entry.path)
+        .collect();
+    if staged_by_kite && let Err(error) = execute_git(&["add", "-A"]) {
+        // Git stages what it can before it refuses the rest, as it does for
+        // an untracked file outside a sparse checkout's directories.
+        let staged = if marked.is_empty() {
+            None
+        } else {
+            staged_paths().ok()
+        };
+        let _ = unstage_keeping_marks(&marked, staged.as_deref());
+        return Err(error);
     }
-    // Dirty submodule contents cannot be staged in the parent repository.
     let staged = staged_paths()?;
+    // Neither a submodule's uncommitted contents nor an edit outside a sparse
+    // checkout's directories is staged by `add -A`, and neither is an error.
     if staged.is_empty() {
         anyhow::bail!(
-            "Nothing could be staged in this repository. Save changes inside modified submodules from their own directories."
+            "Nothing could be staged in this repository. Save changes inside a submodule from its own directory. In a sparse checkout, check out a directory with `git sparse-checkout add` to save changes in it."
         );
     }
 
     let msg = format!("{SAVE_PREFIX} {}", clock::now().strftime("%H:%M:%S"));
     if let Err(error) = commit_git(&msg, Hooks::Skip) {
-        // Left staged, Kite's own `add -A` would pass for a hand-picked
-        // selection, and the next `kt` would save only that stale subset.
         if staged_by_kite {
-            let _ = execute_git(&["reset", "-q"]);
+            let _ = unstage_keeping_marks(&marked, Some(&staged));
         }
         return Err(error);
     }
@@ -294,7 +315,7 @@ fn save() -> Result<()> {
             say!(
                 "{} `{}` is a Git repository of its own, so this save holds its commit, not its files. To change that, `kt undo`, then ignore it or `git submodule add` it.",
                 "!".yellow(),
-                visible(&nested.path)
+                visible(&String::from_utf8_lossy(&nested.path))
             );
         }
     }
@@ -567,7 +588,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Save changes inside modified submodules")
+                .contains("Save changes inside a submodule from its own directory")
         );
         assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), before);
 
@@ -581,6 +602,89 @@ mod tests {
             std::fs::read_to_string(repo.path.join("nested/tracked.txt")).unwrap(),
             "inner work\n"
         );
+    }
+
+    /// Unstaging Kite's `add -A` after a failed commit also clears the marks
+    /// `git add -N` made, and without them `git diff` no longer shows the files.
+    #[test]
+    fn a_failed_save_keeps_intent_to_add_marks() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let status = || git(&repo.path, &["status", "--porcelain"]);
+        git(&repo.path, &["config", "gpg.program", "false"]);
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        write_file(&repo.path, "new.txt", "draft\n");
+        write_file(&repo.path, "unmarked.txt", "left alone\n");
+        git(&repo.path, &["add", "-N", "new.txt"]);
+        assert_eq!(status(), " A new.txt\n?? unmarked.txt\n");
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(status(), " A new.txt\n?? unmarked.txt\n");
+
+        // A file moved by hand and marked is listed as a rename, with nothing
+        // shown as added.
+        git(&repo.path, &["reset", "-q"]);
+        std::fs::remove_file(repo.path.join("new.txt")).unwrap();
+        std::fs::rename(repo.path.join("tracked.txt"), repo.path.join("moved.txt")).unwrap();
+        git(&repo.path, &["add", "-N", "moved.txt"]);
+        let moved = " R tracked.txt -> moved.txt\n?? unmarked.txt\n";
+        assert_eq!(status(), moved);
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(status(), moved);
+    }
+
+    /// A new file inside what `HEAD` holds as a file gets in the way of the
+    /// reset that keeps marks: the deletion stays staged, and the retry then
+    /// saves that deletion alone.
+    #[test]
+    fn a_failed_save_beside_a_mark_unstages_a_file_replaced_by_a_directory() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let status = || git(&repo.path, &["status", "--porcelain"]);
+        git(&repo.path, &["config", "gpg.program", "false"]);
+        git(&repo.path, &["config", "commit.gpgsign", "true"]);
+        std::fs::remove_file(repo.path.join("tracked.txt")).unwrap();
+        write_file(&repo.path, "tracked.txt/inside.txt", "now a directory\n");
+        write_file(&repo.path, "new.txt", "draft\n");
+        git(&repo.path, &["add", "-N", "new.txt"]);
+        assert_eq!(status(), " A new.txt\n D tracked.txt\n");
+
+        run_save_in_repo(&repo.path).expect_err("the commit cannot be signed");
+        assert_eq!(status(), " A new.txt\n D tracked.txt\n");
+
+        git(&repo.path, &["config", "commit.gpgsign", "false"]);
+        run_save_in_repo(&repo.path).expect("the retry should save everything");
+        assert_eq!(status(), "");
+    }
+
+    /// Git stages what it can before refusing the rest. Left in the index,
+    /// that part would pass for a hand-picked selection on the next `kt`.
+    #[test]
+    fn a_save_git_refuses_to_stage_in_full_leaves_nothing_staged() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let status = || git(&repo.path, &["status", "--porcelain"]);
+        write_file(&repo.path, "kept/one.txt", "one\n");
+        write_file(&repo.path, "left-out/one.txt", "one\n");
+        git(&repo.path, &["add", "-A"]);
+        git(&repo.path, &["commit", "-m", "chore: add directories"]);
+        git(&repo.path, &["sparse-checkout", "set", "--cone", "kept"]);
+        write_file(&repo.path, "kept/one.txt", "edited\n");
+        write_file(&repo.path, "kept/loose.txt", "untracked\n");
+        write_file(&repo.path, "kept/new.txt", "marked\n");
+        git(&repo.path, &["add", "-N", "kept/new.txt"]);
+        // Outside the directories the checkout holds, where Git adds nothing
+        // unless told to.
+        write_file(&repo.path, "left-out/new.txt", "new\n");
+        let before = status();
+
+        let error = run_save_in_repo(&repo.path).expect_err("Git will not add the file");
+        assert!(
+            format!("{error:#}").contains("left-out/new.txt"),
+            "{error:#}"
+        );
+        assert_eq!(status(), before);
     }
 
     /// Kite's own `add -A` is not a selection. Left in the index by a commit

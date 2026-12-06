@@ -1022,6 +1022,33 @@ fn ship_babysit_launches_the_agent_with_the_pull_request() {
         stdout.contains("codex exited; stopped babysitting"),
         "{stdout}"
     );
+    assert!(!stdout.contains("left running"), "{stdout}");
+}
+
+/// The user quit the agent, not the server it had started for them, so Kite
+/// says that it closed it.
+#[test]
+fn ship_babysit_says_when_it_closes_what_the_agent_left_running() {
+    let repo = PrRepo::new();
+    write_executable(&repo.cli.path, "codex", "#!/bin/sh\nsleep 30 &\n");
+    let output = repo
+        .ship_command("[]")
+        .arg("--babysit")
+        .env("KITE_AGENT", "codex")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            "codex exited; stopped babysitting https://example.invalid/pull/1 and closed what it left running"
+        ),
+        "{stdout}"
+    );
 }
 
 fn write_executable(dir: &std::path::Path, name: &str, script: &str) {

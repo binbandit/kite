@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::ui::say;
-use session::Session;
+use session::{Session, Stop};
 
 const AGENT_ENV: &str = "KITE_AGENT";
 
@@ -98,12 +98,27 @@ impl Harness {
         let mut stop = StopSignals::register()?;
         let args = self.agent.args(&babysit_prompt(url));
         match supervise(&self.program, &args, url, &Watch::github(), stop.recv()).await? {
-            Ending::AgentExited(status) if status.success() => {
-                say!("{} {name} exited; stopped babysitting {url}", "·".dimmed());
+            Ending::AgentExited {
+                status,
+                closed_leftovers,
+            } => {
+                // Said because nobody asked for it: the user quit the agent,
+                // not the server it had started for them.
+                let leftovers = if closed_leftovers {
+                    " and closed what it left running"
+                } else {
+                    ""
+                };
+                if !status.success() {
+                    anyhow::bail!(
+                        "{name} failed ({status}), so Kite stopped babysitting {url}{leftovers}."
+                    );
+                }
+                say!(
+                    "{} {name} exited; stopped babysitting {url}{leftovers}",
+                    "·".dimmed()
+                );
                 Ok(())
-            }
-            Ending::AgentExited(status) => {
-                anyhow::bail!("{name} failed ({status}), so Kite stopped babysitting {url}.")
             }
             Ending::PullRequest(ending) => {
                 say!("{} {url} {ending}. Closed {name}.", "✓".green());
@@ -140,8 +155,12 @@ impl Watch {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Ending {
-    /// The agent, and everything it started, exited on its own.
-    AgentExited(ExitStatus),
+    /// The agent exited on its own.
+    AgentExited {
+        status: ExitStatus,
+        /// Something it had started was still running, and Kite closed it.
+        closed_leftovers: bool,
+    },
     /// The pull request was merged or closed, and the agent was closed.
     PullRequest(&'static str),
     /// `stop` finished first, and the agent was closed.
@@ -158,7 +177,7 @@ async fn supervise(
     stop: impl Future<Output = ()>,
 ) -> Result<Ending> {
     let mut session = Session::start(program, args, watch.terminal)?;
-    let ending = {
+    let mut ending = {
         let exited = session.wait();
         let closed = wait_until_closed(url, watch);
         tokio::pin!(exited, closed, stop);
@@ -167,7 +186,10 @@ async fn supervise(
         tokio::select! {
             biased;
             () = &mut stop => Ending::Interrupted,
-            status = &mut exited => Ending::AgentExited(status?),
+            status = &mut exited => Ending::AgentExited {
+                status: status?,
+                closed_leftovers: false,
+            },
             ending = &mut closed => Ending::PullRequest(ending),
         }
     };
@@ -176,7 +198,14 @@ async fn supervise(
     // as it would otherwise keep the terminal where no key reaches Kite.
     let stopped = session.stop(watch.grace).await;
     session.restore_terminal(stopped.as_ref().ok().copied());
-    stopped.context("Could not stop the agent")?;
+    let stopped = stopped.context("Could not stop the agent")?;
+    // The agent itself had exited, so whatever was stopped is what it left.
+    if let Ending::AgentExited {
+        closed_leftovers, ..
+    } = &mut ending
+    {
+        *closed_leftovers = stopped != Stop::AlreadyGone;
+    }
     Ok(ending)
 }
 
@@ -685,7 +714,10 @@ exit 0"#,
             .expect("babysitting outlived the agent")
             .unwrap();
 
-            assert!(matches!(ending, Ending::AgentExited(status) if status.success()));
+            assert!(matches!(
+                ending,
+                Ending::AgentExited { status, closed_leftovers: true } if status.success()
+            ));
             let server = fakes.pids("server-pid")[0];
             assert!(gone(server).await, "the agent's server is still running");
         }
@@ -776,7 +808,10 @@ while [ ! -e "$1.go" ]; do sleep 0.05; done"#,
             reap(zombie);
 
             let ending = ending.expect("babysitting waited on a zombie").unwrap();
-            assert!(matches!(ending, Ending::AgentExited(status) if status.success()));
+            assert!(matches!(
+                ending,
+                Ending::AgentExited { status, closed_leftovers: false } if status.success()
+            ));
         }
 
         #[tokio::test]
@@ -816,7 +851,10 @@ while :; do sleep 0.05; done"#,
                 .await
                 .unwrap();
 
-            assert!(matches!(ending, Ending::AgentExited(status) if status.code() == Some(42)));
+            assert!(matches!(
+                ending,
+                Ending::AgentExited { status, closed_leftovers: false } if status.code() == Some(42)
+            ));
         }
     }
 }

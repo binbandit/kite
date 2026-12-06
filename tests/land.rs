@@ -2427,6 +2427,141 @@ fn landing_refuses_a_saved_file_this_sparse_checkout_leaves_out() {
     assert_eq!(git(&repo.path, &["status", "--porcelain"]), "");
 }
 
+/// A saved file outside a sparse checkout's directories that is on disk all
+/// the same, with a further edit, beside other uncommitted work. Returns the
+/// save and the status.
+fn save_and_edit_outside_a_sparse_checkout(repo: &Path) -> (String, String) {
+    write_file(repo, "kept/in.txt", "base\n");
+    write_file(repo, "left-out/out.txt", "base\n");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "chore: add directories"]);
+    git(repo, &["sparse-checkout", "set", "--cone", "kept"]);
+    write_file(repo, "left-out/out.txt", "saved\n");
+    git(repo, &["add", "--sparse", "left-out/out.txt"]);
+    git(repo, &["commit", "-qm", "[kite] save 12:00:00"]);
+    let saved = git(repo, &["rev-parse", "HEAD"]);
+
+    write_file(repo, "left-out/out.txt", "saved\nedited since\n");
+    write_file(repo, "kept/in.txt", "edited\n");
+    write_file(repo, "left-out/loose.txt", "untracked\n");
+    (saved, git(repo, &["status", "--porcelain"]))
+}
+
+fn assert_work_outside_a_sparse_checkout_intact(repo: &Path, status: &str) {
+    assert_eq!(git(repo, &["status", "--porcelain"]), status);
+    for (path, content) in [
+        ("left-out/out.txt", "saved\nedited since\n"),
+        ("kept/in.txt", "edited\n"),
+        ("left-out/loose.txt", "untracked\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(repo.join(path)).unwrap(),
+            content,
+            "{path}"
+        );
+    }
+}
+
+/// Stashing uncommitted work takes a file outside a sparse checkout's
+/// directories out of the working tree, so a saved one that was on disk when
+/// the plan was checked is left out by the time it is staged. Staged all the
+/// same, it would look deleted and the edit to it would stay in the stash.
+#[test]
+fn landing_refuses_a_saved_file_the_stash_takes_out_of_a_sparse_checkout() {
+    let repo = init_repo();
+    let (saved, status) = save_and_edit_outside_a_sparse_checkout(&repo.path);
+
+    let model = FakeModel::start(200);
+    let refused = model.land(&repo.path, &["land", "--yes", "--allow-dirty"]);
+
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("\"left-out/out.txt\""), "{stderr}");
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), saved);
+    assert_work_outside_a_sparse_checkout_intact(&repo.path, &status);
+
+    // The way out the refusal names.
+    git(&repo.path, &["sparse-checkout", "add", "left-out"]);
+    let landed = model.land(&repo.path, &["land", "--yes", "--allow-dirty"]);
+    model.finish();
+    assert_success(&landed);
+    assert_eq!(
+        git(&repo.path, &["log", "-1", "--format=%s"]),
+        "feat: landed\n"
+    );
+    assert_work_outside_a_sparse_checkout_intact(&repo.path, &status);
+}
+
+/// The other way out the refusal names: a fine land commits in a private
+/// checkout and stages nothing here.
+#[test]
+fn a_fine_land_carries_work_outside_a_sparse_checkout() {
+    let repo = init_repo();
+    let (_, status) = save_and_edit_outside_a_sparse_checkout(&repo.path);
+
+    let model = FakeModel::start(200);
+    let landed = model.land(
+        &repo.path,
+        &["land", "--yes", "--allow-dirty", "-g", "fine"],
+    );
+    model.finish();
+
+    assert_success(&landed);
+    assert_eq!(
+        git(&repo.path, &["log", "-1", "--format=%s"]),
+        "feat: window 1\n"
+    );
+    assert_work_outside_a_sparse_checkout_intact(&repo.path, &status);
+}
+
+/// Git restores a file outside a sparse checkout's directories to the index
+/// alone and reports nothing, so an edit made after staging stays in the
+/// stash. Kite may say the work is restored only when it is on disk.
+#[test]
+fn a_restore_that_leaves_work_out_of_a_sparse_checkout_says_so() {
+    let repo = init_repo();
+    write_file(&repo.path, "kept/in.txt", "base\n");
+    write_file(&repo.path, "left-out/out.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-qm", "chore: add directories"]);
+    git(&repo.path, &["sparse-checkout", "set", "--cone", "kept"]);
+    write_file(&repo.path, "kept/in.txt", "saved\n");
+    git(&repo.path, &["commit", "-qam", "[kite] save 12:00:00"]);
+    write_file(&repo.path, "left-out/out.txt", "staged\n");
+    git(&repo.path, &["add", "--sparse", "left-out/out.txt"]);
+    write_file(&repo.path, "left-out/out.txt", "staged\nnot staged\n");
+
+    let model = FakeModel::start(200);
+    let output = model.land(&repo.path, &["land", "--yes", "--allow-dirty"]);
+    model.finish();
+
+    assert_eq!(
+        git(&repo.path, &["log", "-1", "--format=%s"]),
+        "feat: landed\n"
+    );
+    assert_eq!(git(&repo.path, &["show", ":left-out/out.txt"]), "staged\n");
+    let on_disk = std::fs::read_to_string(repo.path.join("left-out/out.txt")).ok();
+    if on_disk.as_deref() == Some("staged\nnot staged\n") {
+        // A Git that does bring the edit back leaves nothing to report.
+        assert_success(&output);
+        return;
+    }
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("\"left-out/out.txt\""), "{stderr}");
+    assert!(stderr.contains("not staged"), "{stderr}");
+    let stash = git(&repo.path, &["stash", "list", "--format=%H"]);
+    assert_eq!(
+        git(
+            &repo.path,
+            &["show", &format!("{}:left-out/out.txt", stash.trim())]
+        ),
+        "staged\nnot staged\n"
+    );
+    // The stash is the user's to take from; nothing is left for `kt undo`.
+    assert_success(&kt(&repo.path, &[]).output().unwrap());
+}
+
 /// Without `--index`, Git tracks every file it restores again. A secret the
 /// user stopped tracking (`git rm --cached`, then ignored) must stay out of
 /// the index, or the next save commits it.

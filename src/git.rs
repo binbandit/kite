@@ -31,6 +31,9 @@ struct Checkout {
     /// The checkout's administrative directory, unique to each linked
     /// worktree even when several sit on detached commits.
     git_dir: String,
+    /// The directory every worktree of the repository shares, which holds
+    /// its config file.
+    common_dir: PathBuf,
 }
 
 /// Asked once per directory, in one subprocess: every git call needs the
@@ -48,24 +51,29 @@ fn current_checkout() -> Result<Option<Checkout>> {
     {
         return Ok(Some(checkout.clone()));
     }
-    let Some(paths) = rev_parse_paths(&["--show-toplevel", "--absolute-git-dir"])? else {
+    const PATHS: [&str; 3] = ["--show-toplevel", "--absolute-git-dir", "--git-common-dir"];
+    let Some(paths) = rev_parse_paths(&PATHS)? else {
         return Ok(None);
     };
     // One line each, unless a path itself holds a newline; then ask for them
     // one at a time.
-    let (root, git_dir) = match paths.split_once('\n') {
-        Some((root, git_dir)) if !git_dir.contains('\n') => (root.to_string(), git_dir.to_string()),
-        _ => (
-            rev_parse_paths(&["--show-toplevel"])?.unwrap_or_default(),
-            rev_parse_paths(&["--absolute-git-dir"])?.unwrap_or_default(),
-        ),
+    let lines: Vec<&str> = paths.split('\n').collect();
+    let [root, git_dir, common_dir] = match lines[..] {
+        [root, git_dir, common_dir] => [root, git_dir, common_dir].map(str::to_string),
+        _ => {
+            let one =
+                |path| -> Result<String> { Ok(rev_parse_paths(&[path])?.unwrap_or_default()) };
+            [one(PATHS[0])?, one(PATHS[1])?, one(PATHS[2])?]
+        }
     };
-    if root.is_empty() || git_dir.is_empty() {
+    if root.is_empty() || git_dir.is_empty() || common_dir.is_empty() {
         anyhow::bail!("Could not identify the current Git worktree.");
     }
     let checkout = Checkout {
         root: PathBuf::from(root),
         git_dir,
+        // Git gives this one relative to where it was asked.
+        common_dir: cwd.join(common_dir),
     };
     *cached = Some((cwd, checkout.clone()));
     Ok(Some(checkout))
@@ -97,6 +105,37 @@ fn rev_parse_paths(args: &[&str]) -> Result<Option<String>> {
 
 pub(crate) fn repo_root() -> Result<PathBuf> {
     Ok(checkout()?.root)
+}
+
+/// Whether the repository's own config file could hold a key of `section`,
+/// which is all `git config --local` reads. Every such key sits under a
+/// header that starts `[section`, so a file that never spells one holds none,
+/// and finding that out costs no subprocess. An unreadable file is left for
+/// Git to answer.
+pub(crate) fn local_config_may_hold(section: &str) -> bool {
+    let Ok(checkout) = checkout() else {
+        return true;
+    };
+    let Ok(config) = std::fs::read(checkout.common_dir.join("config")) else {
+        return true;
+    };
+    let header = format!("[{section}");
+    config
+        .windows(header.len())
+        .any(|window| window.eq_ignore_ascii_case(header.as_bytes()))
+}
+
+/// Whether Git could be leaving files out of this checkout as a sparse one.
+/// It reads the directories to keep from one file of its own, and without
+/// that file leaves nothing out, so a "no" costs no subprocess.
+pub(crate) fn sparse_checkout_may_apply() -> bool {
+    let Ok(checkout) = checkout() else {
+        return true;
+    };
+    Path::new(&checkout.git_dir)
+        .join("info/sparse-checkout")
+        .try_exists()
+        .unwrap_or(true)
 }
 
 pub(crate) fn is_inside_git_repository() -> Result<bool> {
@@ -248,7 +287,7 @@ pub(crate) fn git_error_lines(failure: &anyhow::Error) -> Vec<String> {
 pub(crate) fn execute_git_with(
     args: &[&str],
     envs: &[(&str, &str)],
-    stdin_data: Option<&str>,
+    stdin_data: Option<&[u8]>,
 ) -> Result<String> {
     let mut command = git_command()?;
     command
@@ -274,7 +313,7 @@ pub(crate) fn execute_git_with(
         let writer = stdin_data.map(|data| {
             use std::io::Write;
             let mut stdin = child.stdin.take().expect("stdin should be piped");
-            scope.spawn(move || stdin.write_all(data.as_bytes()))
+            scope.spawn(move || stdin.write_all(data))
         });
 
         let output = child
@@ -302,10 +341,92 @@ pub(crate) fn execute_git_with(
     Ok(String::from_utf8_lossy_owned(output.stdout))
 }
 
-pub(crate) fn has_staged_changes(status: &str) -> bool {
-    status
-        .lines()
-        .any(|line| line.starts_with(|code: char| code != ' ' && code != '?'))
+/// One entry of `git status --porcelain -z`: its two status codes, and the
+/// path exactly as Git holds it.
+pub(crate) struct StatusEntry<'a> {
+    index: u8,
+    worktree: u8,
+    pub(crate) path: &'a [u8],
+}
+
+impl StatusEntry<'_> {
+    /// Whether the index holds a change to it that is ready to commit.
+    pub(crate) fn is_staged(&self) -> bool {
+        !matches!(self.index, b' ' | b'?')
+    }
+
+    pub(crate) fn is_unmerged(&self) -> bool {
+        is_conflict(self.index, self.worktree)
+    }
+
+    /// Whether `git add -N` marked it. Only a file the index merely intends
+    /// to add can show in the working tree as added, or as the new name of a
+    /// rename or copy: `mv old new && git add -N new` is listed as ` R`.
+    pub(crate) fn is_intent_to_add(&self) -> bool {
+        self.index == b' ' && matches!(self.worktree, b'A' | b'R' | b'C')
+    }
+}
+
+/// The entries of `git status --porcelain -z` output.
+pub(crate) fn status_entries(status: &[u8]) -> Vec<StatusEntry<'_>> {
+    let mut entries = Vec::new();
+    let mut fields = status.split(|&byte| byte == 0);
+    while let Some(field) = fields.next() {
+        let [index, worktree, b' ', path @ ..] = field else {
+            continue;
+        };
+        // A rename or copy is followed by the path it came from, which is
+        // not an entry and must not be read as one.
+        if matches!(index, b'R' | b'C') || matches!(worktree, b'R' | b'C') {
+            fields.next();
+        }
+        entries.push(StatusEntry {
+            index: *index,
+            worktree: *worktree,
+            path,
+        });
+    }
+    entries
+}
+
+/// Unstages everything, as `git reset` does, and leaves the `marked` paths
+/// the way `git add -N` had them. `staged` is what the index holds staged.
+/// Without that list the marks go as well: kept blind, every file Kite added
+/// would come back as a mark beside them.
+pub(crate) fn unstage_keeping_marks(
+    marked: &HashSet<&[u8]>,
+    staged: Option<&[StagedPath]>,
+) -> Result<()> {
+    let (Some(staged), false) = (staged, marked.is_empty()) else {
+        return execute_git(&["reset", "-q"]).map(|_| ());
+    };
+    // The other added paths leave the index first. Left in, one inside what
+    // `HEAD` holds as a file would stop the reset from putting that file
+    // back, and it would stay staged as deleted.
+    let unmarked = staged
+        .iter()
+        .filter(|path| path.added && !marked.contains(path.path.as_slice()))
+        .flat_map(|path| [path.path.as_slice(), b"\0"])
+        .collect::<Vec<_>>()
+        .concat();
+    // If they cannot be dropped the marks go as well: leaving nothing staged
+    // matters more.
+    let keep_marks = unmarked.is_empty()
+        || execute_git_with(
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            &[],
+            Some(&unmarked),
+        )
+        .is_ok();
+    // `--intent-to-add` leaves each path the reset drops from the index, by
+    // now only the marked ones, as a mark. The working tree is not read, so
+    // a mark comes back whatever has become of its file since.
+    let reset: &[&str] = if keep_marks {
+        &["reset", "-q", "--intent-to-add"]
+    } else {
+        &["reset", "-q"]
+    };
+    execute_git(reset).map(|_| ())
 }
 
 /// Whether a commit runs the repository's Git hooks.
@@ -611,16 +732,14 @@ pub(crate) fn ensure_no_git_operation(command: &str) -> Result<()> {
 /// True when the repository is mid-merge, mid-rebase, or otherwise holding
 /// unmerged index entries. Git's own message for this is a wall of hints.
 pub(crate) fn has_unmerged_paths(status: &str) -> bool {
-    status.lines().any(|line| {
-        let mut codes = line.chars();
-        let (Some(index), Some(worktree)) = (codes.next(), codes.next()) else {
-            return false;
-        };
-        index == 'U'
-            || worktree == 'U'
-            || (index == 'A' && worktree == 'A')
-            || (index == 'D' && worktree == 'D')
-    })
+    status.lines().any(
+        |line| matches!(line.as_bytes(), [index, worktree, ..] if is_conflict(*index, *worktree)),
+    )
+}
+
+/// Whether a status entry's two codes are those of an unresolved conflict.
+fn is_conflict(index: u8, worktree: u8) -> bool {
+    index == b'U' || worktree == b'U' || (index == worktree && matches!(index, b'A' | b'D'))
 }
 
 pub(crate) fn is_save_subject(subject: &str) -> bool {
@@ -771,7 +890,10 @@ pub(crate) fn check_ref(ref_name: &str) -> Option<String> {
 
 /// A path the next commit will change.
 pub(crate) struct StagedPath {
-    pub(crate) path: String,
+    /// Exactly as Git holds it, which need not be UTF-8.
+    pub(crate) path: Vec<u8>,
+    /// Not in `HEAD`.
+    pub(crate) added: bool,
     /// Newly added as a pointer to another repository's commit. The commit
     /// records which commit that repository is on and none of its files.
     pub(crate) new_gitlink: bool,
@@ -794,10 +916,11 @@ pub(crate) fn staged_paths() -> Result<Vec<StagedPath>> {
         let mut fields = record.change.split(|&byte| byte == b' ');
         let new_mode = fields.nth(1);
         let status = fields.nth(2);
+        let added = status == Some(b"A");
         paths.push(StagedPath {
-            // Only counted and shown, so an odd name must not block the save.
-            path: String::from_utf8_lossy(record.path).into_owned(),
-            new_gitlink: new_mode == Some(b"160000") && status == Some(b"A"),
+            path: record.path.to_vec(),
+            added,
+            new_gitlink: added && new_mode == Some(b"160000"),
         });
         rest = record.rest;
     }
@@ -835,7 +958,7 @@ pub(crate) fn empty_tree() -> Result<String> {
     Ok(execute_git_with(
         &["hash-object", "-w", "-t", "tree", "--stdin"],
         &[],
-        Some(""),
+        Some(b""),
     )?
     .trim()
     .to_string())
@@ -1175,18 +1298,132 @@ mod tests {
         assert!(!rendered.contains("left in place"));
     }
 
+    /// The path a rename came from is its own field, and one that looks
+    /// like an entry must not be taken for a conflict or a staged change.
     #[test]
-    fn has_staged_changes_detects_index_entries() {
-        assert!(has_staged_changes("M  src/main.rs\n"));
-        assert!(has_staged_changes("A  new.rs\n"));
-        assert!(has_staged_changes("MM src/main.rs\n"));
+    fn status_entries_skip_the_path_a_rename_came_from() {
+        let status = b" M edited.rs\0R  new.rs\0UU old.rs\0 R moved.rs\0M  was.rs\0?? scratch.rs\0";
+        let entries = status_entries(status);
+
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path).collect();
+        assert_eq!(
+            paths,
+            [&b"edited.rs"[..], b"new.rs", b"moved.rs", b"scratch.rs"]
+        );
+        assert!(!entries.iter().any(StatusEntry::is_unmerged));
+        let staged: Vec<_> = entries.iter().map(StatusEntry::is_staged).collect();
+        assert_eq!(staged, [false, true, false, false]);
     }
 
     #[test]
-    fn has_staged_changes_ignores_only_unstaged_and_untracked_entries() {
-        assert!(!has_staged_changes(" M src/main.rs\n"));
-        assert!(!has_staged_changes("?? scratch.txt\n"));
-        assert!(!has_staged_changes(" M src/main.rs\n?? scratch.txt\n"));
+    fn status_entries_tell_marks_conflicts_and_staged_changes_apart() {
+        let codes = |status: &[u8]| {
+            let entry = &status_entries(status)[0];
+            (
+                entry.is_staged(),
+                entry.is_unmerged(),
+                entry.is_intent_to_add(),
+            )
+        };
+        assert_eq!(codes(b" A marked.rs\0"), (false, false, true));
+        assert_eq!(codes(b" R moved.rs\0old.rs\0"), (false, false, true));
+        assert_eq!(codes(b" D gone.rs\0"), (false, false, false));
+        assert_eq!(codes(b"A  added.rs\0"), (true, false, false));
+        assert_eq!(codes(b"MM both.rs\0"), (true, false, false));
+        assert_eq!(codes(b"?? scratch.rs\0"), (false, false, false));
+        assert_eq!(codes(b"AA theirs.rs\0"), (true, true, false));
+        assert_eq!(codes(b"DU ours.rs\0"), (true, true, false));
+    }
+
+    #[test]
+    fn unstaging_without_the_staged_list_leaves_no_file_marked() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        std::fs::write(repo.path.join("marked.txt"), "marked\n").unwrap();
+        std::fs::write(repo.path.join("loose.txt"), "loose\n").unwrap();
+        git(&repo.path, &["add", "-N", "marked.txt"]);
+        git(&repo.path, &["add", "-A"]);
+
+        let marked = HashSet::from([b"marked.txt".as_slice()]);
+        with_repo_cwd(&repo.path, || unstage_keeping_marks(&marked, None)).unwrap();
+
+        assert_eq!(
+            git(&repo.path, &["status", "--porcelain"]),
+            "?? loose.txt\n?? marked.txt\n"
+        );
+    }
+
+    /// A land skips its check for files a stash took out of a sparse checkout
+    /// on a "no", so a "no" where Git does leave files out would let it stage
+    /// them as deleted.
+    #[test]
+    fn a_sparse_checkout_may_apply_only_in_the_worktree_that_set_one() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let linked = TempDir::new("kite-linked-sparse");
+        let checkout = linked.path.join("checkout");
+        git(
+            &repo.path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let may_apply = |from: &std::path::Path| with_repo_cwd(from, sparse_checkout_may_apply);
+        assert!(!may_apply(&repo.path));
+        assert!(!may_apply(&checkout));
+
+        git(&checkout, &["sparse-checkout", "set", "--cone", "kept"]);
+        assert!(may_apply(&checkout));
+        assert!(!may_apply(&repo.path));
+
+        git(
+            &repo.path,
+            &["sparse-checkout", "set", "--no-cone", "/kept/"],
+        );
+        assert!(may_apply(&repo.path));
+    }
+
+    /// The legacy marker lookup skips Git on a "no", so a "no" for a file
+    /// that holds a key would hide an unfinished land.
+    #[test]
+    fn local_config_may_hold_a_section_once_its_header_is_written() {
+        let _lock = acquire_cwd_lock();
+        let repo = init_repo();
+        let may_hold =
+            |from: &std::path::Path| with_repo_cwd(from, || local_config_may_hold("kite"));
+        assert!(!may_hold(&repo.path));
+
+        // However the header is spelled, Git reads the key the same way.
+        let config = repo.path.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("  [KITE \"preland\"]\n\tbranch = main\n");
+        std::fs::write(&config, text).unwrap();
+        assert_eq!(
+            git(&repo.path, &["config", "--local", "kite.preland.branch"]),
+            "main\n"
+        );
+
+        // One file for the whole repository, wherever it is asked from.
+        std::fs::create_dir_all(repo.path.join("deep/er")).unwrap();
+        let linked = TempDir::new("kite-linked-config");
+        let checkout = linked.path.join("checkout");
+        git(
+            &repo.path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        for from in [&repo.path, &repo.path.join("deep/er"), &checkout] {
+            assert!(may_hold(from), "{}", from.display());
+        }
     }
 
     #[test]

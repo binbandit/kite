@@ -2491,7 +2491,11 @@ fn an_unreadable_marker_says_what_is_wrong_with_it() {
     let repo = init_repo();
     let record = r#"{"version":99,"phase":"empty"}"#;
     let blob = with_repo_cwd(&repo.path, || {
-        execute_git_with(&["hash-object", "-w", "--stdin"], &[], Some(record))
+        execute_git_with(
+            &["hash-object", "-w", "--stdin"],
+            &[],
+            Some(record.as_bytes()),
+        )
     })
     .expect("marker should be written");
     git(&repo.path, &["update-ref", LAND_STATE_REF, blob.trim()]);
