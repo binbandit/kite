@@ -92,7 +92,9 @@ fn plan_windows(
 }
 
 fn land_windows_in_repo(repo: &Path, base: &KiteBase, windows: &[WindowPlan]) -> Result<()> {
-    with_repo_cwd(repo, || execute_windowed_land(base, windows, Hooks::Run))
+    with_repo_cwd(repo, || {
+        execute_windowed_land(base, windows, &[], Hooks::Run)
+    })
 }
 
 fn tree(repo: &Path, revision: &str) -> String {

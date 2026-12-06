@@ -32,6 +32,7 @@ pub(super) fn land_windows(
     pre_land_sha: &str,
     transaction_ref: &str,
     windows: &[WindowPlan],
+    commit_hooks: &[String],
     hooks: Hooks,
 ) -> Result<HashSet<String>> {
     if check_ref(transaction_ref).as_deref() != Some(pre_land_sha) {
@@ -40,7 +41,16 @@ pub(super) fn land_windows(
     execute_git(&["symbolic-ref", "HEAD", transaction_ref])?;
 
     let checkout = PrivateCheckout::add(pre_land_sha, transaction_ref)?;
-    let built = checkout.run(|| build_windows(base, pre_land_sha, transaction_ref, windows, hooks));
+    let built = checkout.run(|| {
+        build_windows(
+            base,
+            pre_land_sha,
+            transaction_ref,
+            windows,
+            commit_hooks,
+            hooks,
+        )
+    });
     checkout.remove();
     let hook_changes = built?;
     // Without hook changes the landed tree is the saved one, already in place.
@@ -65,24 +75,19 @@ const COMMIT_HOOKS: [&str; 4] = [
     "post-commit",
 ];
 
-/// Refuses a land that would skip a commit hook. A relative `core.hooksPath`
-/// resolves inside whichever checkout commits, and the private one holds a
-/// window's files at a time: those of its last save, given here with the
-/// window's saves. A hook Git runs in this checkout and would not find among
-/// them is skipped. Husky generates a whole hooks directory that ignores
-/// itself; a hook can be generated into a tracked directory, or added by a
-/// later save than the first.
-pub(super) fn ensure_hooks_reach_private_checkout<'a>(
-    windows: impl Iterator<Item = (&'a Range<usize>, &'a str)>,
-) -> Result<()> {
+/// The commit hooks the private checkout has to hold for Git to run them
+/// there: those Git runs here from a relative `core.hooksPath`, which
+/// resolves inside whichever checkout commits. Named as paths from a
+/// checkout's root.
+pub(super) fn commit_hooks_to_carry() -> Result<Vec<String>> {
     // Unset means Git's own hooks directory, which every checkout shares.
     let Ok(configured) = execute_git(&["config", "--type=path", "--get", "core.hooksPath"]) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let hooks_path = configured.trim_end_matches('\n');
     // An absolute path is one directory, the same from every checkout.
     if !Path::new(hooks_path).is_relative() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // A relative path names a directory in each checkout, and the hooks at
     // stake are the ones Git runs from it here. There are none when the
@@ -91,25 +96,41 @@ pub(super) fn ensure_hooks_reach_private_checkout<'a>(
     // As a saved file is named: Git reads `<commit>:./path` from the
     // directory it is run in.
     let directory = hooks_path.trim_end_matches('/').trim_start_matches("./");
-    let hooks: Vec<String> = COMMIT_HOOKS
+    Ok(COMMIT_HOOKS
         .iter()
         .filter(|hook| launchable(&here.join(hook)))
         .map(|hook| format!("{directory}/{hook}"))
-        .collect();
-    let Some(first) = hooks.first() else {
+        .collect())
+}
+
+const WITHOUT_THE_HOOK: &str =
+    "Land with the default granularity to run it, or pass --no-verify to skip hooks.";
+
+/// Refuses, before anything is planned, a land bound to skip one of `hooks`:
+/// one that is not among the files of a window to commit, given as its saves
+/// and the last of them. The private checkout holds a window's files and no
+/// others while it commits the window. Husky generates a whole hooks
+/// directory that ignores itself; a hook can be generated into a tracked
+/// directory, or added by a later save than the first.
+///
+/// The files are only asked about by name here. Whether Git would run each
+/// hook is settled by [`ensure_hooks_would_run`], once they are checked out.
+pub(super) fn ensure_hooks_are_saved<'a>(
+    hooks: &[String],
+    windows: impl Iterator<Item = (&'a Range<usize>, &'a str)>,
+) -> Result<()> {
+    let windows: Vec<_> = windows.collect();
+    let (Some(first), false) = (hooks.first(), windows.is_empty()) else {
         return Ok(());
     };
-    const ADVICE: &str = "This granularity commits in a private checkout of the saved files, where Git would not find the hook and would commit without running it. Land with the default granularity to run it, or pass --no-verify to skip hooks. No history was rewritten.";
-    // The path leaves the repository at once, for a directory that is not
-    // there beside the private checkout. Git has no saved file to look up.
-    if directory == ".." || directory.starts_with("../") {
+    const SKIPPED: &str = "This granularity commits in a private checkout of the saved files, where Git would not find the hook and would commit without running it.";
+    // The hooks path leaves the repository at once, for a directory that is
+    // not there beside the private checkout. Git has no saved file to look
+    // up.
+    if first.starts_with("../") {
         anyhow::bail!(
-            "The commit hook `{first}` (core.hooksPath) is not among the saved files. {ADVICE}"
+            "The commit hook `{first}` (core.hooksPath) is not among the saved files. {SKIPPED} {WITHOUT_THE_HOOK} No history was rewritten."
         );
-    }
-    let windows: Vec<_> = windows.collect();
-    if windows.is_empty() {
-        return Ok(());
     }
     // Each hook in each window's files, asked in one call.
     let names: String = hooks
@@ -134,7 +155,23 @@ pub(super) fn ensure_hooks_reach_private_checkout<'a>(
             Some(true) => format!("the files of {}", name_saves(windows[lacking].0)),
             _ => "the saved files".to_string(),
         };
-        anyhow::bail!("The commit hook `{hook}` (core.hooksPath) is not among {lacking}. {ADVICE}");
+        anyhow::bail!(
+            "The commit hook `{hook}` (core.hooksPath) is not among {lacking}. {SKIPPED} {WITHOUT_THE_HOOK} No history was rewritten."
+        );
+    }
+    Ok(())
+}
+
+/// Refuses to commit in this checkout, the private one, without one of
+/// `hooks`. Asked of the files themselves, now that a window's are checked
+/// out, this is what Git is about to do: it finds a hook saved without its
+/// executable bit, or one a sparse checkout leaves out, and does not run it.
+fn ensure_hooks_would_run(hooks: &[String]) -> Result<()> {
+    let root = repo_root()?;
+    if let Some(hook) = hooks.iter().find(|hook| !launchable(&root.join(hook))) {
+        anyhow::bail!(
+            "The commit hook `{hook}` (core.hooksPath) is missing or not executable among these saved files. This granularity commits in a private checkout of them, where Git would commit without running it. {WITHOUT_THE_HOOK}"
+        );
     }
     Ok(())
 }
@@ -206,6 +243,7 @@ fn build_windows(
     pre_land_sha: &str,
     transaction_ref: &str,
     windows: &[WindowPlan],
+    commit_hooks: &[String],
     hooks: Hooks,
 ) -> Result<HashSet<String>> {
     // Share the user's checkout's transaction ref, so every commit made here
@@ -242,7 +280,8 @@ fn build_windows(
     let mut previous_save = base.tree_ish()?;
     let last = windows.len().saturating_sub(1);
     for (position, window) in windows.iter().enumerate() {
-        let (landed, changed) = land_window(&previous_save, window, hooks, tip).with_context(|| {
+        let landed = land_window(&previous_save, window, hooks, commit_hooks, tip);
+        let (landed, changed) = landed.with_context(|| {
             let mut context = format!("Could not land {}", name_saves(&window.saves));
             if position < last {
                 context.push_str(
@@ -265,6 +304,7 @@ fn land_window(
     previous_save: &str,
     window: &WindowPlan,
     hooks: Hooks,
+    commit_hooks: &[String],
     tip: Tip,
 ) -> Result<(Tip, HashSet<String>)> {
     let entries = saved_entries(previous_save, &window.save)?;
@@ -286,6 +326,9 @@ fn land_window(
         None => execute_git(&["read-tree", "--empty"])?,
     };
 
+    if !window.commits.is_empty() {
+        ensure_hooks_would_run(commit_hooks)?;
+    }
     let (tip, hook_changes) = create_commits(&window.commits, hooks, &entries, tip)?;
     for path in changed_paths(&target, &tip.tree)? {
         if !hook_changes.contains(&path) {

@@ -81,7 +81,9 @@ impl LandPlan {
     fn execute(&self, base: &KiteBase, hooks: Hooks) -> Result<()> {
         match self {
             LandPlan::Whole(commits) => execute_land(base, commits, hooks),
-            LandPlan::History(plan) => execute_windowed_land(base, &plan.windows, hooks),
+            LandPlan::History(plan) => {
+                execute_windowed_land(base, &plan.windows, &plan.commit_hooks, hooks)
+            }
         }
     }
 }
@@ -434,13 +436,27 @@ fn ensure_checked_out(saved: &[String]) -> Result<()> {
     )
 }
 
-fn execute_windowed_land(base: &KiteBase, windows: &[WindowPlan], hooks: Hooks) -> Result<()> {
+/// Lands `windows` in a private checkout. `commit_hooks` are the hooks each
+/// commit there must find, as [`replay::commit_hooks_to_carry`] names them.
+fn execute_windowed_land(
+    base: &KiteBase,
+    windows: &[WindowPlan],
+    commit_hooks: &[String],
+    hooks: Hooks,
+) -> Result<()> {
     if windows.iter().all(|window| window.commits.is_empty()) {
         anyhow::bail!("Refusing to land an empty plan - that would discard the saves.");
     }
 
     run_land_transaction(|pre_land_sha, transaction_ref| {
-        replay::land_windows(base, pre_land_sha, transaction_ref, windows, hooks)
+        replay::land_windows(
+            base,
+            pre_land_sha,
+            transaction_ref,
+            windows,
+            commit_hooks,
+            hooks,
+        )
     })
 }
 

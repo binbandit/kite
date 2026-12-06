@@ -1067,19 +1067,25 @@ fn timed_saves(repo: &Path, minutes: &[i64]) -> Vec<String> {
         .map(|(index, minute)| {
             write_file(repo, &format!("work/step_{index:02}.txt"), "done\n");
             write_file(repo, "shared.txt", &format!("after step {index}\n"));
-            git(repo, &["add", "-A"]);
-            let date = format!("@{} +0000", 1_790_000_000 + minute * 60);
-            let committed = Command::new("git")
-                .args(["commit", "-qm", &format!("[kite] save {index}")])
-                .env("GIT_COMMITTER_DATE", &date)
-                .env("GIT_AUTHOR_DATE", &date)
-                .current_dir(repo)
-                .output()
-                .unwrap();
-            assert_success(&committed);
-            git(repo, &["rev-parse", "HEAD"]).trim().to_string()
+            save_at(repo, *minute, &index.to_string())
         })
         .collect()
+}
+
+/// Saves the files as they are, at the given number of minutes after the
+/// same arbitrary start.
+fn save_at(repo: &Path, minute: i64, name: &str) -> String {
+    git(repo, &["add", "-A"]);
+    let date = format!("@{} +0000", 1_790_000_000 + minute * 60);
+    let committed = Command::new("git")
+        .args(["commit", "-qm", &format!("[kite] save {name}")])
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_AUTHOR_DATE", &date)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert_success(&committed);
+    git(repo, &["rev-parse", "HEAD"]).trim().to_string()
 }
 
 fn tree_of(repo: &Path, revision: &str) -> String {
@@ -2076,9 +2082,14 @@ fn a_windowed_land_refuses_hooks_its_private_checkout_would_skip() {
 /// callers keep it out of the saves.
 #[cfg(unix)]
 fn write_rejecting_hook(hook: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(hook, "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(hook);
+}
+
+#[cfg(unix)]
+fn make_executable(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Two more saves, then a land with `core.hooksPath` set. It is refused over
@@ -2195,35 +2206,90 @@ fn a_windowed_land_is_not_refused_over_a_hook_git_would_not_run() {
 /// symlink `.githooks`, and expects the hook to have run.
 #[cfg(unix)]
 fn assert_windowed_land_runs_saved_hook_in(hooks_path: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let repo = init_repo();
-    write_file(
-        &repo.path,
-        "tools/hooks/pre-commit",
-        "#!/bin/sh\necho ran >> \"$HOOK_LOG\"\n",
-    );
-    std::fs::set_permissions(
-        repo.path.join("tools/hooks/pre-commit"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    write_file(&repo.path, "tools/hooks/pre-commit", LOGGING_HOOK);
+    make_executable(&repo.path.join("tools/hooks/pre-commit"));
     std::os::unix::fs::symlink("tools/hooks", repo.path.join(".githooks")).unwrap();
     git(&repo.path, &["add", "--all"]);
     git(&repo.path, &["commit", "-qm", "chore: add hooks"]);
     timed_saves(&repo.path, &[0, 1]);
     git(&repo.path, &["config", "core.hooksPath", hooks_path]);
-    let log = TempDir::new("kite-hook-log");
 
+    let (landed, hook_ran) = windowed_land_logging_hooks(&repo.path);
+    assert_success(&landed);
+    assert!(hook_ran, "the hook never ran");
+}
+
+/// A hook that leaves a line in `$HOOK_LOG` each time it runs.
+const LOGGING_HOOK: &str = "#!/bin/sh\necho ran >> \"$HOOK_LOG\"\n";
+
+/// Lands window by window with `HOOK_LOG` set. Returns the land and whether
+/// a hook ran.
+#[cfg(unix)]
+fn windowed_land_logging_hooks(repo: &Path) -> (Output, bool) {
+    let log = TempDir::new("kite-hook-log");
     let model = FakeModel::start(200);
     let landed = model
-        .configure(kt(&repo.path, &["land", "--yes", "-g", "fine"]))
+        .configure(kt(repo, &["land", "--yes", "-g", "fine"]))
         .env("HOOK_LOG", log.path.join("log"))
         .output()
         .unwrap();
     model.finish();
+    (landed, log.path.join("log").exists())
+}
 
+/// Git finds a hook saved without its executable bit and does not run it. An
+/// earlier window can hold the hook that way, made executable only by a later
+/// save. Its name is among that window's files, so this shows only in the
+/// private checkout, where the land is refused with the saves restored.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_refuses_a_hook_an_earlier_window_holds_without_its_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = init_repo();
+    write_file(&repo.path, ".githooks/pre-commit", LOGGING_HOOK);
+    // A window of its own: an hour before the save that makes it executable.
+    timed_saves(&repo.path, &[-60]);
+    std::fs::set_permissions(
+        repo.path.join(".githooks/pre-commit"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let saves = timed_saves(&repo.path, &[0, 1]);
+    git(&repo.path, &["config", "core.hooksPath", ".githooks"]);
+
+    let (refused, hook_ran) = windowed_land_logging_hooks(&repo.path);
+    assert!(
+        !refused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("`.githooks/pre-commit`"), "{stderr}");
+    assert!(stderr.contains("not executable"), "{stderr}");
+    assert!(stderr.contains("--no-verify"), "{stderr}");
+    assert!(!hook_ran, "a later window was committed");
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]).trim(), saves[1]);
+}
+
+/// Saves that cancel out land no commit, so no hook is wanted for them. The
+/// window after them can add the hook its own commits run.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_wants_no_hook_for_a_window_that_lands_nothing() {
+    let repo = init_repo();
+    write_file(&repo.path, "scratch.txt", "an idea\n");
+    save_at(&repo.path, -120, "try an idea");
+    std::fs::remove_file(repo.path.join("scratch.txt")).unwrap();
+    save_at(&repo.path, -119, "drop it");
+    write_file(&repo.path, ".githooks/pre-commit", LOGGING_HOOK);
+    make_executable(&repo.path.join(".githooks/pre-commit"));
+    timed_saves(&repo.path, &[0, 1]);
+    git(&repo.path, &["config", "core.hooksPath", ".githooks"]);
+
+    let (landed, hook_ran) = windowed_land_logging_hooks(&repo.path);
     assert_success(&landed);
-    assert!(log.path.join("log").exists(), "the hook never ran");
+    assert!(hook_ran, "the hook never ran");
 }
 
 /// A hooks path can be a tracked symlink to the directory that holds the
