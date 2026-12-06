@@ -208,14 +208,9 @@ async fn plan_land(
     auto_confirm: bool,
 ) -> Result<Option<LandPlan>> {
     if granularity != Granularity::Coarse && !scope.files.paths().is_empty() {
-        // Checked before any request is made: this plan can only be built in
-        // the private checkout.
-        if hooks == Hooks::Run {
-            replay::ensure_hooks_reach_private_checkout()?;
-        }
         // No manual fallback: one hand-written message cannot stand in for a
         // history of commits, and an error leaves the saves as they are.
-        return plan_history(&scope.base, scope.save_count, granularity)
+        return plan_history(&scope.base, scope.save_count, granularity, hooks)
             .await
             .map(|plan| Some(LandPlan::History(plan)));
     }

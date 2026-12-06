@@ -2081,11 +2081,11 @@ fn write_rejecting_hook(hook: &Path) {
     std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Two windows of saves, then a land with `core.hooksPath` set. It is refused
-/// over the `pre-commit` hook there before the model is asked for anything,
-/// with the saves left as they were.
+/// Two more saves, then a land with `core.hooksPath` set. It is refused over
+/// the `pre-commit` hook there before the model is asked for anything, with
+/// the saves left as they were. Returns what Kite said.
 #[cfg(unix)]
-fn assert_windowed_land_refused_over_hook_in(repo: &Path, hooks_path: &str) {
+fn assert_windowed_land_refused_over_hook_in(repo: &Path, hooks_path: &str) -> String {
     let saves = timed_saves(repo, &[0, 1]);
     git(repo, &["config", "core.hooksPath", hooks_path]);
     let model = FakeModel::start(200);
@@ -2104,6 +2104,23 @@ fn assert_windowed_land_refused_over_hook_in(repo: &Path, hooks_path: &str) {
     );
     assert!(stderr.contains("--no-verify"), "{stderr}");
     assert_eq!(git(repo, &["rev-parse", "HEAD"]).trim(), saves[1]);
+    stderr.into_owned()
+}
+
+/// A hook that a later save adds is not among the files of the windows
+/// before it. Their commits are made from those files alone, and would be
+/// made without the hook that every commit in this checkout runs.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_refuses_a_hook_an_earlier_window_does_not_hold() {
+    let repo = init_repo();
+    // A window of its own: an hour before the saves that add the hook.
+    timed_saves(&repo.path, &[-60]);
+    std::fs::create_dir(repo.path.join(".githooks")).unwrap();
+    write_rejecting_hook(&repo.path.join(".githooks/pre-commit"));
+
+    let refusal = assert_windowed_land_refused_over_hook_in(&repo.path, ".githooks");
+    assert!(refusal.contains("the files of save 1."), "{refusal}");
 }
 
 /// The saves can hold the hooks directory and still not the hook: one each
@@ -2173,12 +2190,11 @@ fn a_windowed_land_is_not_refused_over_a_hook_git_would_not_run() {
     assert_success(&landed);
 }
 
-/// A hooks path can be a tracked symlink to the directory that holds the
-/// hooks. The private checkout gets both, so the hooks run there and the land
-/// must not be refused as if they were missing.
+/// Lands two saves window by window in a repository whose saved
+/// `tools/hooks/pre-commit` logs each run, reached through the tracked
+/// symlink `.githooks`, and expects the hook to have run.
 #[cfg(unix)]
-#[test]
-fn a_windowed_land_runs_hooks_reached_through_a_tracked_symlink() {
+fn assert_windowed_land_runs_saved_hook_in(hooks_path: &str) {
     use std::os::unix::fs::PermissionsExt;
     let repo = init_repo();
     write_file(
@@ -2195,7 +2211,7 @@ fn a_windowed_land_runs_hooks_reached_through_a_tracked_symlink() {
     git(&repo.path, &["add", "--all"]);
     git(&repo.path, &["commit", "-qm", "chore: add hooks"]);
     timed_saves(&repo.path, &[0, 1]);
-    git(&repo.path, &["config", "core.hooksPath", ".githooks"]);
+    git(&repo.path, &["config", "core.hooksPath", hooks_path]);
     let log = TempDir::new("kite-hook-log");
 
     let model = FakeModel::start(200);
@@ -2208,6 +2224,23 @@ fn a_windowed_land_runs_hooks_reached_through_a_tracked_symlink() {
 
     assert_success(&landed);
     assert!(log.path.join("log").exists(), "the hook never ran");
+}
+
+/// A hooks path can be a tracked symlink to the directory that holds the
+/// hooks. The private checkout gets both, so the hooks run there and the land
+/// must not be refused as if they were missing.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_runs_hooks_reached_through_a_tracked_symlink() {
+    assert_windowed_land_runs_saved_hook_in(".githooks");
+}
+
+/// `..` in a hooks path does not have to lead out of the repository. Where
+/// it leads to saved files, the hooks are in the private checkout too.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_runs_hooks_whose_path_steps_back_inside_the_repository() {
+    assert_windowed_land_runs_saved_hook_in("./tools/../tools/hooks");
 }
 
 /// A relative `core.hooksPath` that names no directory in this repository,
