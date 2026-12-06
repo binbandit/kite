@@ -2058,7 +2058,7 @@ fn a_windowed_land_refuses_hooks_its_private_checkout_would_skip() {
         String::from_utf8_lossy(&refused.stdout)
     );
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("`.husky/_`"), "{stderr}");
+    assert!(stderr.contains("`.husky/_/pre-commit`"), "{stderr}");
     assert!(stderr.contains("--no-verify"), "{stderr}");
     assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]).trim(), saves[1]);
 
@@ -2070,6 +2070,47 @@ fn a_windowed_land_refuses_hooks_its_private_checkout_would_skip() {
         git(&repo.path, &["log", "-1", "--format=%s"]).trim(),
         "feat: window 1"
     );
+}
+
+/// The saves can hold the hooks directory and still not the hook: one each
+/// machine generates beside a tracked note. The private checkout gets the
+/// directory without it, and Git would commit there without running it.
+#[cfg(unix)]
+#[test]
+fn a_windowed_land_refuses_a_hook_its_tracked_directory_does_not_hold() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = init_repo();
+    write_file(&repo.path, ".githooks/README.md", "Run `make hooks`.\n");
+    git(&repo.path, &["add", "--all"]);
+    git(&repo.path, &["commit", "-qm", "chore: describe the hooks"]);
+    write_file(&repo.path, ".git/info/exclude", ".githooks/pre-commit\n");
+    write_file(
+        &repo.path,
+        ".githooks/pre-commit",
+        "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n",
+    );
+    std::fs::set_permissions(
+        repo.path.join(".githooks/pre-commit"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let saves = timed_saves(&repo.path, &[0, 1]);
+    git(&repo.path, &["config", "core.hooksPath", ".githooks"]);
+
+    let model = FakeModel::start(200);
+    let refused = model.land(&repo.path, &["land", "--yes", "-g", "fine"]);
+    // Refused before the model was asked for anything.
+    assert_eq!(model.finish(), 0);
+
+    assert!(
+        !refused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("`.githooks/pre-commit`"), "{stderr}");
+    assert!(stderr.contains("--no-verify"), "{stderr}");
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]).trim(), saves[1]);
 }
 
 /// A hooks path can be a tracked symlink to the directory that holds the
@@ -2389,6 +2430,35 @@ fn undoing_a_cancelled_land_never_pushes_its_saves() {
 
     assert_success(&kt(&repo.path, &["publish"]).output().unwrap());
     assert_eq!(git(&remote.path, &["rev-parse", &branch]), saves);
+}
+
+/// Git reports a failure and changes nothing when the untracked files it is
+/// asked to restore are already there. For a stash that holds nothing else
+/// that is the whole restore: a hook put them back, or an earlier restore was
+/// cut short after Git wrote them. Called a refusal, it left every command
+/// asking for a `kt undo` that could never finish.
+#[cfg(unix)]
+#[test]
+fn untracked_work_already_in_place_counts_as_restored() {
+    let repo = init_repo();
+    save(&repo.path);
+    install_pre_commit_hook(
+        &repo.path,
+        "#!/bin/sh\nprintf 'untracked work\\n' > pending.txt\n",
+    );
+    write_file(&repo.path, "pending.txt", "untracked work\n");
+
+    let output = land(&repo.path, true, || {});
+
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("already in place"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("pending.txt")).unwrap(),
+        "untracked work\n"
+    );
+    // Nothing is left for `kt undo`, so the next command is not sent to it.
+    assert_success(&kt(&repo.path, &[]).output().unwrap());
 }
 
 /// A sparse checkout marks the files it leaves out as not checked out, and

@@ -433,9 +433,6 @@ fn after_failed_apply(
         );
     }
     let after = worktree_status()?;
-    if after == before {
-        return Ok(Applied::Refused(failure));
-    }
     let tracked = |status: &str| -> Vec<String> {
         status
             .lines()
@@ -443,24 +440,35 @@ fn after_failed_apply(
             .map(str::to_string)
             .collect()
     };
+    // Git's one complaint is that it would not write the untracked files.
+    let untracked_refused = !complaints.is_empty() && only_untracked_refused;
     if tracked(&after) == tracked(before) {
-        // Git refused the tracked changes, because one of those files has
-        // changed here or something sits where a new file goes, and put the
-        // stash's untracked files back all the same. They stay where they
-        // are: nothing here deletes a file, and as exact copies they are no
-        // obstacle to trying again.
-        return Ok(Applied::Refused(failure.context(
-            "Git put your untracked files back and refused the rest",
-        )));
-    }
-    // Tracked changes went in. They all did, and nothing is missing, when
-    // the untracked files are what Git refused and they are in place: one an
-    // earlier attempt put back, or the kept copy of a file the user stopped
-    // tracking (`git rm --cached`), which is in the stash twice and whose
-    // tracked half has just brought it back.
-    let whole_after_all =
-        !complaints.is_empty() && only_untracked_refused && untracked_files_are_back(stash)?;
-    if !whole_after_all {
+        // No tracked change went in. That is still the whole restore for a
+        // stash that holds untracked files alone, once each is in place: a
+        // hook wrote it, or an earlier restore was cut short after Git had.
+        // Refused, the same restore would be asked for again without end.
+        let nothing_is_missing = untracked_refused
+            && holds_untracked_files_alone(stash)?
+            && untracked_files_are_back(stash)?;
+        if !nothing_is_missing {
+            return Ok(Applied::Refused(if after == before {
+                failure
+            } else {
+                // Git refused the tracked changes, because one of those
+                // files has changed here or something sits where a new file
+                // goes, and put the stash's untracked files back all the
+                // same. They stay where they are: nothing here deletes a
+                // file, and as exact copies they are no obstacle to trying
+                // again.
+                failure.context("Git put your untracked files back and refused the rest")
+            }));
+        }
+    } else if !(untracked_refused && untracked_files_are_back(stash)?) {
+        // Tracked changes went in. They all did, and nothing is missing,
+        // only when the untracked files are what Git refused and they are in
+        // place: one an earlier attempt put back, or the kept copy of a file
+        // the user stopped tracking (`git rm --cached`), which is in the
+        // stash twice and whose tracked half has just brought it back.
         return Ok(Applied::Partly(failure));
     }
     // Git names each file it would not write over.
@@ -470,6 +478,20 @@ fn after_failed_apply(
         .map(str::to_string)
         .collect();
     Ok(whole(left))
+}
+
+/// Whether the stash holds no change to a tracked file, staged or not: its
+/// files and its index are the commit it was made on.
+fn holds_untracked_files_alone(stash: &str) -> Result<bool> {
+    let trees = execute_git(&[
+        "rev-parse",
+        &format!("{stash}^{{tree}}"),
+        &format!("{stash}^1^{{tree}}"),
+        &format!("{stash}^2^{{tree}}"),
+    ])?;
+    let mut trees = trees.lines();
+    let base = trees.next();
+    Ok(base.is_some() && trees.all(|tree| Some(tree) == base))
 }
 
 /// Every changed and untracked path. Untracked files are listed one by one,

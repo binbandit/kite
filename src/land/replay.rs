@@ -55,27 +55,70 @@ pub(super) fn land_windows(
     Ok(hook_changes)
 }
 
-/// Refuses a land whose commit hooks the private checkout would not find. A
-/// relative `core.hooksPath` resolves inside whichever checkout commits, so
-/// a hooks directory the saves do not hold (husky generates one that ignores
-/// itself) does not exist there, and Git would commit without running any.
+/// The hooks Git runs for a commit.
+const COMMIT_HOOKS: [&str; 4] = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+];
+
+/// Refuses a land that would skip a commit hook. A relative `core.hooksPath`
+/// resolves inside whichever checkout commits, so a hook the saves do not
+/// hold does not exist in the private one, and Git would commit there without
+/// running it. Husky generates a whole hooks directory that ignores itself; a
+/// hook can also be generated into a directory that is tracked.
 pub(super) fn ensure_hooks_reach_private_checkout() -> Result<()> {
     // Unset means Git's own hooks directory, which every checkout shares.
     let Ok(configured) = execute_git(&["config", "--type=path", "--get", "core.hooksPath"]) else {
         return Ok(());
     };
     let hooks_path = configured.trim_end_matches('\n');
-    // A relative path names a directory in each checkout. One that is not
-    // here either holds no hooks to skip, as when the setting is a global
-    // convention this repository does not follow.
-    let skipped = Path::new(hooks_path).is_relative()
-        && repo_root()?.join(hooks_path).is_dir()
-        // Any entry counts: a hooks path can be a tracked symlink to the
-        // directory that holds them.
-        && execute_git(&["cat-file", "-e", &format!("HEAD:{hooks_path}")]).is_err();
-    if skipped {
+    // An absolute path is one directory, the same from every checkout.
+    if !Path::new(hooks_path).is_relative() {
+        return Ok(());
+    }
+    // A relative path names a directory in each checkout, and the hooks at
+    // stake are the ones in it here. There are none when the setting is a
+    // global convention this repository does not follow.
+    let here = repo_root()?.join(hooks_path);
+    let directory = hooks_path.trim_end_matches('/');
+    let hooks: Vec<String> = COMMIT_HOOKS
+        .iter()
+        .filter(|hook| here.join(hook).is_file())
+        .map(|hook| format!("{directory}/{hook}"))
+        .collect();
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    // Whether the saves hold them, asked in one call, the directory first.
+    let names: String = std::iter::once(directory)
+        .chain(hooks.iter().map(String::as_str))
+        .map(|path| format!("HEAD:{path}\n"))
+        .collect();
+    let saved = execute_git_with(&["cat-file", "--batch-check"], &[], Some(names.as_bytes()))?;
+    // A line each: `<id> <type> <size>`, or `<name> missing`.
+    let saved: Vec<&str> = saved.lines().collect();
+    let [saved_directory, saved_hooks @ ..] = saved.as_slice() else {
+        anyhow::bail!("Git did not say whether the saves hold the commit hooks");
+    };
+    anyhow::ensure!(
+        saved_hooks.len() == hooks.len(),
+        "Git did not say whether the saves hold each commit hook"
+    );
+    let missing = |line: &str| line.ends_with(" missing");
+    // Git does not look through a symlink. A hooks path saved as one, to the
+    // directory that holds the hooks, is taken to bring them along.
+    if !missing(saved_directory) && saved_directory.split(' ').nth(1) != Some("tree") {
+        return Ok(());
+    }
+    let skipped = hooks
+        .iter()
+        .zip(saved_hooks)
+        .find(|(_, saved)| missing(saved));
+    if let Some((hook, _)) = skipped {
         anyhow::bail!(
-            "Commit hooks live in `{hooks_path}` (core.hooksPath), which the saves do not include. This granularity commits in a private checkout of the saved files, where Git would find no hooks and run none. Land with the default granularity to run them, or pass --no-verify to skip them. No history was rewritten."
+            "The commit hook `{hook}` (core.hooksPath) is not among the saved files. This granularity commits in a private checkout of the saved files, where Git would not find the hook and would commit without running it. Land with the default granularity to run it, or pass --no-verify to skip hooks. No history was rewritten."
         );
     }
     Ok(())
