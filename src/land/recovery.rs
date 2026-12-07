@@ -1,719 +1,723 @@
-//! Undo saves and lands, or finish recovery after an interrupted command.
+//! Durable rollback records, atomic Git ref updates, undo, and crash recovery.
 
-use super::publish::remote_moved;
-use super::replay::remove_abandoned_checkout;
-use super::{stash, state::*};
-use crate::git::{
-    DETACHED_TARGET, Head, check_ref, current_worktree_key, ensure_no_git_operation,
-    ensure_root_commit, execute_git, has_head_commit, has_remote, head_position, head_symbolic_ref,
-    is_ancestor, is_save_subject, origin_branch_tip, short_sha,
+use std::{fmt::Write as _, path::Path};
+
+use anyhow::{Context, Result, bail, ensure};
+use colored::Colorize;
+use serde::{Deserialize, Serialize};
+
+use super::{remote_moved, stash, windows::remove_abandoned_checkout};
+use crate::{
+    clock,
+    git::{self, DETACHED_TARGET, Head},
+    ui::{confirm, flatten_error, pluralize, say, still, visible},
 };
-use crate::ui::{Spinner, confirm, flatten_error, pluralize, say, visible};
-use anyhow::{Context, Result};
-use colored::*;
-use std::path::Path;
 
-/// Reverses the most recent thing Kite did on this branch.
-///
-/// A quicksave sitting on top of history is by definition more recent than any
-/// land beneath it, so that goes first; otherwise this undoes the last land.
-/// Running it repeatedly walks back through saves and then the land, which is
-/// the order they happened in.
-pub(crate) fn undo() -> Result<()> {
-    ensure_no_git_operation("kt undo")?;
+pub(super) const PRE_LAND_REF: &str = "refs/kite/pre_land";
+pub(super) const PRE_LAND_BRANCH_KEY: &str = "kite.preland.branch";
+pub(super) const PRE_LAND_HEAD_KEY: &str = "kite.preland.head";
+pub(super) const PRE_LAND_WORKTREE_KEY: &str = "kite.preland.worktree";
+pub(super) const LAND_STATE_REF: &str = "refs/kite/land_state";
+pub(super) const TRANSACTION_REF_PREFIX: &str = "refs/heads/kite-landing-";
+const KA_PREFIX: &str = "refs/kite/keepalive/";
 
-    // An interrupted rewrite takes precedence over the save commit that Kite
-    // was in the middle of replacing. Otherwise `kt undo` would peel saves
-    // from the recorded target while leaving the interrupted transaction
-    // behind.
-    match pre_land_state() {
-        PreLandState::InProgress(_) | PreLandState::LegacyInProgress { .. } => {
-            if recover_interrupted_land()? {
-                stash::restore()?;
-                return Ok(());
-            }
-        }
-        PreLandState::Undoing(_) => return undo_last_land(),
-        PreLandState::Inconsistent(problem) => anyhow::bail!(
-            "{problem}, so it cannot be undone safely. Inspect `{PRE_LAND_REF}` and `{LAND_STATE_REF}`."
-        ),
-        PreLandState::Empty { .. } | PreLandState::Completed(_) => {}
-    }
+#[cfg(test)]
+pub(super) static FAIL_LANDED_HEAD_WRITE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-    if stash::restore()? {
-        return Ok(());
-    }
-
-    if !has_head_commit() {
-        say!("{} Nothing to undo - no commits yet", "·".yellow());
-        return Ok(());
-    }
-
-    let head_subject = execute_git(&["log", "-1", "--pretty=%s"]).unwrap_or_default();
-    if is_save_subject(&head_subject) {
-        return undo_last_save(head_subject.trim());
-    }
-
-    undo_last_land()
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct CompletedLand {
+    pub(super) pre_land_sha: String,
+    pub(super) target: String,
+    pub(super) owner: Option<String>,
+    pub(super) landed_head: String,
+    pub(super) keepalive_ref: String,
 }
 
-/// Uncommits the quicksave on top of history, putting its changes back in the
-/// working tree. A *mixed* reset, so the result is the state the user was in
-/// before they ran `kt` - and it never touches the working tree, so edits made
-/// since the save survive and nothing has to be clean first.
-pub(super) fn undo_last_save(subject: &str) -> Result<()> {
-    match check_ref("HEAD~1") {
-        Some(parent) => execute_git(&["reset", "--mixed", &parent]).map(|_| ())?,
-        None => {
-            // No parent to reset onto. That is the repository's very first
-            // commit only when the save really has none; at the edge of a
-            // shallow clone, unmaking it would cut the branch off from its
-            // history and leave every file in the repository untracked.
-            ensure_root_commit("HEAD")?;
-            // Empty the index and make the branch unborn; leave working files
-            // alone, just like an ordinary mixed reset.
-            match head_position()? {
-                Head::Branch(branch) => {
-                    let saved_head = execute_git(&["rev-parse", "HEAD"])?;
-                    execute_git(&["read-tree", "--empty"])?;
-                    execute_git(&[
-                        "update-ref",
-                        "-d",
-                        &format!("refs/heads/{branch}"),
-                        saved_head.trim(),
-                    ])?;
-                }
-                // Only a branch can be unborn. A detached `HEAD` has to point
-                // at some commit, and deleting the save would leave nowhere for
-                // it to point.
-                Head::Detached(sha) => anyhow::bail!(
-                    "{} is the first commit in this repository and HEAD is detached, so there is nothing to move it back to. Run `git switch -c <name>` first, then `kt undo`.",
-                    short_sha(&sha)
-                ),
-            }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StableLand {
+    Empty,
+    Completed { land: CompletedLand },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct LandingLand {
+    pub(super) pre_land_sha: String,
+    pub(super) target: String,
+    pub(super) owner: String,
+    pub(super) transaction_ref: String,
+    pub(super) keepalive_ref: String,
+    previous: StableLand,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AtomicLandRecord {
+    version: u8,
+    #[serde(flatten)]
+    phase: AtomicLandPhase,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(super) enum AtomicLandPhase {
+    Empty,
+    Landing {
+        land: Box<LandingLand>,
+    },
+    Completed {
+        land: CompletedLand,
+    },
+    Undoing {
+        land: CompletedLand,
+        owner: String,
+        from_head: String,
+    },
+}
+
+pub(super) struct UndoTx {
+    pub(super) state_oid: String,
+    pub(super) land: CompletedLand,
+    pub(super) owner: String,
+    pub(super) from_head: String,
+}
+
+pub(super) enum PreLandState {
+    Atomic(Option<String>, AtomicLandPhase),
+    LegacyInProgress(String),
+    Inconsistent(String),
+}
+
+use AtomicLandPhase as P;
+use PreLandState as S;
+use StableLand as St;
+
+impl PreLandState {
+    pub(super) fn recovery_owner(&self) -> Option<&str> {
+        match self {
+            S::Atomic(_, P::Landing { land }) => Some(&land.owner),
+            S::Atomic(_, P::Undoing { owner, .. }) | S::LegacyInProgress(owner) => Some(owner),
+            _ => None,
         }
     }
+    fn owned(&self) -> Result<bool> {
+        let cur = git::current_worktree_key()?;
+        Ok(match self {
+            S::Atomic(_, P::Landing { land: l }) => {
+                l.owner == cur
+                    || (!Path::new(&l.owner).exists()
+                        && git::head_symbolic_ref().as_deref() == Some(&l.transaction_ref))
+            }
+            _ => self.recovery_owner() == Some(cur.as_str()),
+        })
+    }
+}
 
-    say!(
-        "{} Undid {} {}",
-        "✓".green(),
-        visible(subject).bold(),
-        "- your changes are back in the working tree".dimmed()
-    );
+struct RefTx(String);
+impl RefTx {
+    fn new() -> Self {
+        Self("start\n".into())
+    }
+    fn set(&mut self, name: &str, new: &str, old: Option<&str>) {
+        let _ = match old {
+            Some(o) => writeln!(self.0, "update {name} {new} {o}"),
+            None => writeln!(self.0, "create {name} {new}"),
+        };
+    }
+    fn del(&mut self, name: &str, old: &str) {
+        let _ = writeln!(self.0, "delete {name} {old}");
+    }
+    fn phase(&mut self, phase: AtomicLandPhase, old: Option<&str>) -> Result<String> {
+        let rec = AtomicLandRecord { version: 1, phase };
+        let json = serde_json::to_string(&rec).context("Could not serialize Kite's land marker")?;
+        let oid = git::stdin("hash-object -w --stdin", json.as_bytes())?;
+        let oid = oid.trim();
+        let no_oid = "Git did not return an object id for Kite's land marker";
+        ensure!(!oid.is_empty(), "{no_oid}");
+        self.set(LAND_STATE_REF, oid, old);
+        Ok(oid.into())
+    }
+    fn rollback_pre(&mut self, expected: &str, prev: Option<&str>, msg: &str) -> Result<()> {
+        match (git::check_ref(PRE_LAND_REF).as_deref(), prev) {
+            (Some(c), Some(p)) if c == expected || c == p => self.set(PRE_LAND_REF, p, Some(c)),
+            (None, Some(p)) => self.set(PRE_LAND_REF, p, None),
+            (Some(c), None) if c == expected => self.del(PRE_LAND_REF, c),
+            (None, None) => {}
+            _ => bail!("{msg}"),
+        }
+        Ok(())
+    }
+    fn commit(mut self, clear_legacy: bool) -> Result<()> {
+        self.0.push_str("prepare\ncommit\n");
+        git::stdin("update-ref --stdin", self.0.as_bytes())?;
+        if clear_legacy && git::local_config_may_hold("kite") {
+            let _ = git::ok("config --local --remove-section kite.preland", &[]);
+        }
+        Ok(())
+    }
+}
+fn check_ref(r: &str, sha: &str, msg: &str) -> Result<()> {
+    ensure!(git::check_ref(r).as_deref() == Some(sha), "{msg}");
     Ok(())
 }
-
-/// Cancels an owned land that stopped between recording its rollback state
-/// and recording its final `HEAD`.
-///
-/// Recovery is deliberately explicit. The worktree id proves where Kite was
-/// running, but it cannot prove that a different detached commit checked out
-/// later is still one of Kite's partial commits. Requiring `kt undo` keeps an
-/// ordinary command from silently resetting that newer checkout.
-pub(super) fn recover_interrupted_land() -> Result<bool> {
-    let transaction = match pre_land_state() {
-        PreLandState::InProgress(transaction) => transaction,
-        PreLandState::LegacyInProgress { owner } => {
-            if owner != current_worktree_key()? {
-                anyhow::bail!(
-                    "An interrupted `kt land` belongs to another worktree ({owner}). Run `kt undo` there instead."
-                );
-            }
-            anyhow::bail!(
+pub(super) fn legacy_marker() -> (Option<String>, Option<String>, Option<String>) {
+    let (mut b, mut h, mut w) = (None, None, None);
+    let raw = git::local_config_may_hold("kite")
+        .then(|| git::run("config --local -z --get-regexp", &[r"^kite\.preland\."]).ok())
+        .flatten()
+        .unwrap_or_default();
+    for (k, v) in raw.split('\0').filter_map(|e| e.split_once('\n')) {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k {
+            PRE_LAND_BRANCH_KEY => b = Some(v.into()),
+            PRE_LAND_HEAD_KEY => h = Some(v.into()),
+            PRE_LAND_WORKTREE_KEY => w = Some(v.into()),
+            _ => {}
+        }
+    }
+    (b, h, w)
+}
+pub(super) fn pre_land_state() -> PreLandState {
+    match read_atomic_land_record() {
+        Ok(Some((oid, phase))) => S::Atomic(Some(oid), phase),
+        Ok(None) => match legacy_marker() {
+            (None, None, None) => S::Atomic(None, P::Empty),
+            (b, h, w) => match (git::check_ref(PRE_LAND_REF), b, h, w) {
+                (Some(pre_land_sha), Some(target), Some(landed_head), owner) => {
+                    let keepalive_ref = String::new();
+                    let land = CompletedLand {
+                        pre_land_sha,
+                        target,
+                        owner,
+                        landed_head,
+                        keepalive_ref,
+                    };
+                    S::Atomic(None, P::Completed { land })
+                }
+                (Some(_), Some(_), None, Some(owner)) => S::LegacyInProgress(owner),
+                _ => S::Inconsistent("Kite's rollback marker is incomplete".into()),
+            },
+        },
+        Err(e) => S::Inconsistent(format!("{e:#}")),
+    }
+}
+fn read_atomic_land_record() -> Result<Option<(String, AtomicLandPhase)>> {
+    let out = git::stdin("cat-file --batch", format!("{LAND_STATE_REF}\n").as_bytes())
+        .context("Could not read Kite's atomic land marker")?;
+    let (hdr, json) = out.split_once('\n').unwrap_or((&out, ""));
+    if hdr.ends_with(" missing") {
+        return Ok(None);
+    }
+    let mut f = hdr.split(' ');
+    let (Some(oid), Some("blob")) = (f.next(), f.next()) else {
+        bail!("Kite's atomic land marker is not a blob")
+    };
+    let rec: AtomicLandRecord =
+        serde_json::from_str(json).context("Kite's atomic land marker is not valid JSON")?;
+    let v = rec.version;
+    let ver = format!(
+        "Kite's rollback marker has version {v}, but this Kite reads version 1; use the Kite that wrote it"
+    );
+    ensure!(v == 1, "{ver}");
+    let ne = |xs: &[&str]| xs.iter().all(|s| !s.is_empty());
+    let ok_done = |l: &CompletedLand| {
+        ne(&[&l.pre_land_sha, &l.target, &l.landed_head]) && l.keepalive_ref.starts_with(KA_PREFIX)
+    };
+    let ok = match &rec.phase {
+        P::Empty => true,
+        P::Completed { land } => ok_done(land),
+        P::Undoing {
+            land,
+            owner,
+            from_head,
+        } => ok_done(land) && ne(&[owner, from_head]),
+        P::Landing { land: l } => {
+            let prev = match &l.previous {
+                St::Empty => true,
+                St::Completed { land } => ok_done(land),
+            };
+            ne(&[&l.pre_land_sha, &l.target, &l.owner])
+                && l.transaction_ref.starts_with(TRANSACTION_REF_PREFIX)
+                && l.keepalive_ref.starts_with(KA_PREFIX)
+                && prev
+        }
+    };
+    ensure!(ok, "Kite's rollback marker is incomplete");
+    Ok(Some((oid.into(), rec.phase)))
+}
+pub(super) fn unique_kite_ref(prefix: &str) -> String {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let ns = since.map_or(0, |d| d.subsec_nanos());
+    let ts = clock::now().strftime("%Y%m%d%H%M%S");
+    format!("{prefix}{ts}-{}-{ns}", std::process::id())
+}
+pub(super) fn install_in_progress_marker(
+    state: PreLandState,
+    old_pre: Option<&str>,
+    pre: &str,
+    target: &str,
+    owner: &str,
+    tx_ref: &str,
+) -> Result<(String, LandingLand)> {
+    let (old_oid, recorded) = match state {
+        S::Atomic(oid, P::Empty) => (oid, None),
+        S::Atomic(oid, P::Completed { land }) => (oid, Some(land)),
+        _ => bail!("Kite's rollback marker is not settled; no history changed"),
+    };
+    let bad = "Kite generated an invalid land transaction ref";
+    let id = tx_ref.strip_prefix(TRANSACTION_REF_PREFIX).context(bad)?;
+    let (ka, prev_ka) = (
+        format!("{KA_PREFIX}{id}"),
+        format!("{KA_PREFIX}{id}-previous"),
+    );
+    let (previous, create_prev) = match recorded {
+        None => (St::Empty, None),
+        Some(mut land) => {
+            let c = land.keepalive_ref.is_empty().then(|| {
+                land.keepalive_ref = prev_ka.clone();
+                land.pre_land_sha.clone()
+            });
+            (St::Completed { land }, c)
+        }
+    };
+    let l = LandingLand {
+        pre_land_sha: pre.into(),
+        target: target.into(),
+        owner: owner.into(),
+        transaction_ref: tx_ref.into(),
+        keepalive_ref: ka.clone(),
+        previous,
+    };
+    let mut tx = RefTx::new();
+    let oid = tx.phase(
+        P::Landing {
+            land: Box::new(l.clone()),
+        },
+        old_oid.as_deref(),
+    )?;
+    tx.set(tx_ref, pre, None);
+    tx.set(&ka, pre, None);
+    if let Some(sha) = create_prev {
+        tx.set(&prev_ka, &sha, None);
+    }
+    tx.set(PRE_LAND_REF, pre, old_pre);
+    let err = "Could not install rollback state; no history changed";
+    tx.commit(old_oid.is_none()).context(err)?;
+    Ok((oid, l))
+}
+pub(super) fn record_landed_head(oid: &str, l: &LandingLand, landed_head: &str) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_LANDED_HEAD_WRITE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        bail!("injected landed-head marker failure");
+    }
+    let land = CompletedLand {
+        pre_land_sha: l.pre_land_sha.clone(),
+        target: l.target.clone(),
+        owner: Some(l.owner.clone()),
+        landed_head: landed_head.into(),
+        keepalive_ref: l.keepalive_ref.clone(),
+    };
+    let mut tx = RefTx::new();
+    tx.phase(P::Completed { land }, Some(oid))?;
+    tx.del(&l.transaction_ref, landed_head);
+    if let St::Completed { land } = &l.previous {
+        tx.del(&land.keepalive_ref, &land.pre_land_sha);
+    }
+    tx.commit(false)
+}
+pub(super) fn restore_previous_marker(oid: &str, l: &LandingLand) -> Result<()> {
+    let (phase, prev_pre) = match &l.previous {
+        St::Empty => (P::Empty, None),
+        St::Completed { land } => {
+            let m = "The previous land's keepalive ref moved; recovery stopped safely";
+            check_ref(&land.keepalive_ref, &land.pre_land_sha, m)?;
+            (
+                P::Completed { land: land.clone() },
+                Some(land.pre_land_sha.as_str()),
+            )
+        }
+    };
+    let m = "Kite's current land keepalive ref moved; recovery stopped safely";
+    check_ref(&l.keepalive_ref, &l.pre_land_sha, m)?;
+    let mut tx = RefTx::new();
+    tx.phase(phase, Some(oid))?;
+    if let Some(tip) = git::check_ref(&l.transaction_ref) {
+        tx.del(&l.transaction_ref, &tip);
+    }
+    tx.del(&l.keepalive_ref, &l.pre_land_sha);
+    let m = "Kite's rollback ref moved during recovery; it was left untouched";
+    tx.rollback_pre(&l.pre_land_sha, prev_pre, m)?;
+    tx.commit(false)
+}
+pub(crate) fn undo() -> Result<()> {
+    git::ensure_no_git_operation("kt undo")?;
+    let state = pre_land_state();
+    match &state {
+        S::LegacyInProgress(owner) => {
+            let other = format!(
+                "An interrupted `kt land` belongs to another worktree ({owner}). Run `kt undo` there instead."
+            );
+            ensure!(state.owned()?, "{other}");
+            bail!(
                 "This legacy interrupted land belongs to worktree {owner}, but has no exact transaction ref. Inspect `{PRE_LAND_REF}` before recovering it manually."
             );
         }
-        _ => return Ok(false),
-    };
-    let land = &transaction.landing;
-    if !owns_landing(land)? {
-        anyhow::bail!(
-            "A `kt land` is running or was interrupted in another worktree ({}). Let it finish, or run `kt undo` there if it was interrupted; this worktree was not changed.",
-            land.owner
-        );
-    }
-    let restore_target = if land.target == DETACHED_TARGET {
-        Head::Detached(land.pre_land_sha.clone())
-    } else {
-        Head::Branch(land.target.clone())
-    };
-    // A windowed land may have left its private checkout behind.
-    remove_abandoned_checkout(&land.transaction_ref);
-    restore_head(&restore_target, &land.pre_land_sha, &land.transaction_ref)
-        .context("Could not recover the interrupted land")?;
-    restore_previous_marker(&transaction).context(
-        "The interrupted land was restored, but Kite could not clear its recovery marker",
-    )?;
-    let recovered_position = head_position().unwrap_or(restore_target);
-
-    say!(
-        "{} Recovered interrupted land - back on {} with every save intact",
-        "✓".green(),
-        recovered_position.describe()
-    );
-    Ok(true)
-}
-
-pub(super) fn undo_last_land() -> Result<()> {
-    let state = pre_land_state();
-    let (transaction, target) = match state {
-        PreLandState::Empty { .. } => {
-            say!(
-                "{} {}",
-                "·".yellow(),
-                "Nothing to undo - no quicksave on top and no land recorded".dimmed()
+        S::Atomic(Some(oid), P::Landing { land: l }) => {
+            let other = format!(
+                "A `kt land` is running or was interrupted in another worktree ({}). Let it finish, or run `kt undo` there if it was interrupted; this worktree was not changed.",
+                l.owner
             );
+            ensure!(state.owned()?, "{other}");
+            let target = if l.target == DETACHED_TARGET {
+                Head::Detached(l.pre_land_sha.clone())
+            } else {
+                Head::Branch(l.target.clone())
+            };
+            remove_abandoned_checkout(&l.transaction_ref);
+            let h = restore_head(&target, &l.pre_land_sha, &l.transaction_ref);
+            h.context("Could not recover the interrupted land")?;
+            let m =
+                "The interrupted land was restored, but Kite could not clear its recovery marker";
+            restore_previous_marker(oid, l).context(m)?;
+            let desc = git::head_position().unwrap_or(target).describe();
+            say!(ok "Recovered interrupted land - back on {desc} with every save intact");
+            stash::restore()?;
             return Ok(());
         }
-        PreLandState::Completed(recorded) => {
-            let head = head_position()?;
-            let restore_from = guard_undo_target(&head, &recorded)?;
-            let status = execute_git(&["status", "--porcelain"])?;
-            if !status.trim().is_empty() {
-                anyhow::bail!(
-                    "Working directory is not clean. Please `kt` your changes or stash them before undoing."
-                );
-            }
-            let target = recorded.target.clone();
-            (begin_completed_undo(recorded, &restore_from)?, target)
-        }
-        PreLandState::Undoing(transaction) => {
-            if transaction.owner != current_worktree_key()? {
-                anyhow::bail!(
-                    "An interrupted `kt undo` belongs to another worktree ({}). Finish it there instead.",
-                    transaction.owner
-                );
-            }
-            let target = transaction.land.target.clone();
-            (transaction, target)
-        }
-        PreLandState::InProgress(_) | PreLandState::LegacyInProgress { .. } => {
-            anyhow::bail!("Recover the interrupted land before undoing a completed one")
-        }
-        PreLandState::Inconsistent(problem) => anyhow::bail!(
-            "{problem}, so it cannot be undone safely. Inspect `{PRE_LAND_REF}` and `{LAND_STATE_REF}`."
+        S::Atomic(_, P::Undoing { .. }) => return undo_last_land(state),
+        S::Inconsistent(p) => bail!(
+            "{p}, so it cannot be undone safely. Inspect `{PRE_LAND_REF}` and `{LAND_STATE_REF}`."
         ),
+        _ => {}
+    }
+    if stash::restore()? {
+        return Ok(());
+    }
+    if git::check_ref("HEAD").is_none() {
+        say!(note "Nothing to undo - no commits yet");
+        return Ok(());
+    }
+    let subject = git::run("log -1 --pretty=%s", &[]).unwrap_or_default();
+    if git::is_save_subject(&subject) {
+        if let Some(parent) = git::check_ref("HEAD~1") {
+            git::ok("reset --mixed", &[&parent])?;
+        } else {
+            git::ensure_root_commit("HEAD")?;
+            let head = git::trim("rev-parse HEAD", &[])?;
+            let Head::Branch(b) = git::head_position()? else {
+                let s = git::short_sha(&head);
+                bail!(
+                    "{s} is the first commit in this repository and HEAD is detached, so there is nothing to move it back to. Run `git switch -c <name>` first, then `kt undo`."
+                );
+            };
+            git::ok("read-tree --empty", &[])?;
+            git::ok("update-ref -d", &[&format!("refs/heads/{b}"), &head])?;
+        }
+        say!(ok "Undid {} {}", visible(subject.trim()).bold(), "- your changes are back in the working tree".dimmed());
+        return Ok(());
+    }
+    undo_last_land(state)
+}
+fn undo_last_land(state: PreLandState) -> Result<()> {
+    let tx = match state {
+        S::Atomic(_, P::Empty) => {
+            say!(note "{}", "Nothing to undo - no quicksave on top and no land recorded".dimmed());
+            return Ok(());
+        }
+        S::Atomic(oid, P::Completed { land }) => {
+            let from = guard_undo_target(&git::head_position()?, &land)?;
+            let clean = git::run("status --porcelain", &[])?.trim().is_empty();
+            let dirty = "Working directory is not clean. Please `kt` your changes or stash them before undoing.";
+            ensure!(clean, "{dirty}");
+            begin_completed_undo(oid, land, &from)?
+        }
+        S::Atomic(
+            Some(state_oid),
+            P::Undoing {
+                land,
+                owner,
+                from_head,
+            },
+        ) => {
+            let other = format!(
+                "An interrupted `kt undo` belongs to another worktree ({owner}). Finish it there instead."
+            );
+            ensure!(owner == git::current_worktree_key()?, "{other}");
+            UndoTx {
+                state_oid,
+                land,
+                owner,
+                from_head,
+            }
+        }
+        _ => bail!("Recover the interrupted land before undoing a completed one"),
     };
-
-    restore_completed_land(&transaction)?;
-    finish_completed_undo(&transaction)?;
-    say!("{} Restored pre-land saves", "✓".green());
-
-    // A detached land was never publishable, so only a branch can need this.
-    if target != DETACHED_TARGET && has_remote() {
-        revert_published_land(&target, &transaction.land);
+    restore_completed_land(&tx)?;
+    let land = &tx.land;
+    let m = "The completed land's keepalive ref moved; undo state was preserved";
+    check_ref(&land.keepalive_ref, &land.pre_land_sha, m)?;
+    let mut rtx = RefTx::new();
+    rtx.phase(P::Empty, Some(&tx.state_oid))?;
+    rtx.del(&land.keepalive_ref, &land.pre_land_sha);
+    let m = "Kite's rollback ref moved; undo state was preserved";
+    rtx.rollback_pre(&land.pre_land_sha, None, m)?;
+    let err = "History was restored, but undo state could not be cleared";
+    rtx.commit(false).context(err)?;
+    say!(ok "Restored pre-land saves");
+    if land.target != DETACHED_TARGET && git::has_remote() {
+        revert_published_land(&land.target, land);
     }
     Ok(())
 }
-
-/// Puts `origin` back on the saves when it holds exactly what this land
-/// published. A land that was never published leaves nothing to revert, and
-/// newer remote work is left alone. The lease rejects a remote that moved
-/// after the last fetch, so a stale tracking ref cannot authorize a clobber.
 fn revert_published_land(branch: &str, land: &CompletedLand) {
-    // A land that created no commit (its saves cancelled out, or hooks undid
-    // every change) ends on a commit that existed before it, so origin there
-    // proves no publish. Nothing local can prove one either: a tracking ref
-    // that once held a save does not say who moved origin off it. Pushing
-    // could publish saves that never left this checkout, so origin is left
-    // alone; `kt publish` puts the restored saves back there as a plain
-    // fast-forward when the user wants them.
-    if is_ancestor(&land.landed_head, &land.pre_land_sha) {
+    if git::is_ancestor(&land.landed_head, &land.pre_land_sha) {
         return;
     }
-    let remote = match remote_branch_tip(branch) {
-        Ok(Some(remote)) => remote,
+    let remote = match git::check_ref(&format!("refs/remotes/origin/{branch}")) {
+        Some(t) => Ok(Some(t)),
+        None => still(format!("Checking origin/{branch}"), || {
+            git::origin_branch_tip(branch)
+        }),
+    };
+    let remote = match remote {
+        Ok(Some(r)) => r,
         Ok(None) => return,
-        Err(error) => {
-            say!(
-                "{} Could not check `origin/{branch}`, so it was left untouched: {}",
-                "!".yellow(),
-                flatten_error(&format!("{error:#}"))
-            );
+        Err(e) => {
+            say!(warn "Could not check `origin/{branch}`, so it was left untouched: {}", flatten_error(&format!("{e:#}")));
             return;
         }
     };
     if remote != land.landed_head {
-        if is_ancestor(&land.landed_head, &remote) {
-            say!(
-                "{} `origin/{branch}` has commits on top of the land, so it was left untouched",
-                "!".yellow()
-            );
+        if git::is_ancestor(&land.landed_head, &remote) {
+            say!(warn "`origin/{branch}` has commits on top of the land, so it was left untouched");
         }
         return;
     }
-
-    let spinner = Spinner::still(format!("Restoring origin/{branch}"));
-    let reverted = execute_git(&[
-        "push",
-        &format!(
-            "--force-with-lease=refs/heads/{branch}:{}",
-            land.landed_head
-        ),
-        "origin",
-        &format!("{}:refs/heads/{branch}", land.pre_land_sha),
-    ]);
-    spinner.stop();
-    match reverted {
-        Ok(_) => say!("{} Restored the saves on `origin/{branch}`", "✓".green()),
-        Err(error) if remote_moved(&error) => say!(
-            "{} `origin/{branch}` moved since it was last fetched, so it was left untouched",
-            "!".yellow()
-        ),
-        Err(error) => say!(
-            "{} Could not restore `origin/{branch}`: {}",
-            "!".yellow(),
-            flatten_error(&format!("{error:#}"))
-        ),
+    let lease = format!(
+        "--force-with-lease=refs/heads/{branch}:{}",
+        land.landed_head
+    );
+    let spec = format!("{}:refs/heads/{branch}", land.pre_land_sha);
+    let push = || git::ok("push", &[&lease, "origin", &spec]);
+    match still(format!("Restoring origin/{branch}"), push) {
+        Ok(()) => say!(ok "Restored the saves on `origin/{branch}`"),
+        Err(e) if remote_moved(&e) => {
+            say!(warn "`origin/{branch}` moved since it was last fetched, so it was left untouched")
+        }
+        Err(e) => {
+            say!(warn "Could not restore `origin/{branch}`: {}", flatten_error(&format!("{e:#}")))
+        }
     }
 }
-
-/// Where `origin` has `branch`, from its tracking ref when there is one.
-/// Without one, origin is asked directly: a fetch refspec limited to other
-/// branches never creates the ref, even after the land was published.
-fn remote_branch_tip(branch: &str) -> Result<Option<String>> {
-    if let Some(tracked) = check_ref(&format!("refs/remotes/origin/{branch}")) {
-        return Ok(Some(tracked));
-    }
-    let spinner = Spinner::still(format!("Checking origin/{branch}"));
-    let tip = origin_branch_tip(branch);
-    spinner.stop();
-    tip
-}
-
-/// `refs/kite/pre_land` is a single repo-wide ref, so on its own it says
-/// nothing about where it belongs. Without this guard, landing in one place and
-/// undoing in another hard-resets - and force-pushes - the wrong branch to an
-/// unrelated commit.
-pub(super) fn guard_undo_target(head: &Head, recorded: &CompletedMarker) -> Result<String> {
-    if recorded.target != head.land_key() {
-        anyhow::bail!(
-            "The last land was on {}, but you are on {}. {} - undoing here would reset unrelated history.",
-            describe_landed_target(&recorded.target),
-            head.describe(),
-            recover_landed_target(&recorded.target, &recorded.landed_head)
-        );
-    }
-
-    // A branch name identifies its target across worktrees. "Detached" does
-    // not: every detached linked worktree would otherwise look identical and
-    // could consume another worktree's rollback marker.
-    if matches!(head, Head::Detached(_)) {
-        let Some(landed_worktree) = recorded.owner.as_deref() else {
-            anyhow::bail!(
-                "The last detached land has no worktree recorded, so Kite cannot undo it safely. {} and inspect it before retrying.",
-                recover_landed_target(&recorded.target, &recorded.landed_head)
-            );
+fn guard_undo_target(head: &Head, rec: &CompletedLand) -> Result<String> {
+    let landed = &rec.landed_head;
+    let recover = || match rec.target.as_str() {
+        DETACHED_TARGET => {
+            format!("Check that commit out again with `git switch --detach {landed}`")
+        }
+        b => format!("Run `git switch {b}` first"),
+    };
+    if rec.target != head.land_key() {
+        let exp = if rec.target == DETACHED_TARGET {
+            "a detached HEAD".into()
+        } else {
+            format!("`{}`", rec.target)
         };
-        let current_worktree = current_worktree_key()?;
-        if landed_worktree != current_worktree {
-            anyhow::bail!(
-                "The last detached land belongs to another worktree. Run `kt undo` there instead; its landed commit is recorded at {}.",
-                recorded.landed_head
-            );
-        }
-    }
-
-    // Landing recorded where it left HEAD. If HEAD moved since, undo would
-    // throw away whatever was committed on top of the landed commits.
-    let landed_head = &recorded.landed_head;
-    let current_head = execute_git(&["rev-parse", "HEAD"])?;
-    if current_head.trim() == landed_head {
-        return Ok(current_head.trim().to_string());
-    }
-
-    // Moving forward from a detached land is analogous to adding commits on a
-    // branch, so it can be confirmed. An unrelated or older detached commit is
-    // a different location entirely and must never be reset by this marker.
-    if matches!(head, Head::Detached(_)) && !is_ancestor(landed_head, "HEAD") {
-        anyhow::bail!(
-            "You are no longer on the history produced by the last detached land. Return to it with `git switch --detach {landed_head}`, then run `kt undo` again."
+        let (h, hint) = (head.describe(), recover());
+        bail!(
+            "The last land was on {exp}, but you are on {h}. {hint} - undoing here would reset unrelated history."
         );
     }
-
-    let added: usize = execute_git(&["rev-list", "--count", &format!("{landed_head}..HEAD")])?
-        .trim()
-        .parse()
-        .context("Could not count the commits made since the land")?;
-
-    if confirm(&format!(
-        "{} has moved since that land. Undo will discard {} made since. Continue?",
-        head.describe(),
-        pluralize(added, "commit")
-    ))? {
-        return Ok(current_head.trim().to_string());
+    if matches!(head, Head::Detached(_)) {
+        let owner = rec.owner.as_deref().with_context(|| {
+            format!("The last detached land has no worktree recorded, so Kite cannot undo it safely. {} and inspect it before retrying.", recover())
+        })?;
+        let other = format!(
+            "The last detached land belongs to another worktree. Run `kt undo` there instead; its landed commit is recorded at {landed}."
+        );
+        ensure!(owner == git::current_worktree_key()?, "{other}");
     }
-    anyhow::bail!("Undo cancelled - nothing changed")
+    let cur = git::trim("rev-parse HEAD", &[])?;
+    if cur == *landed {
+        return Ok(cur);
+    }
+    let ok_hist = !matches!(head, Head::Detached(_)) || git::is_ancestor(landed, "HEAD");
+    let gone = format!(
+        "You are no longer on the history produced by the last detached land. Return to it with `git switch --detach {landed}`, then run `kt undo` again."
+    );
+    ensure!(ok_hist, "{gone}");
+    let n = git::trim("rev-list --count", &[&format!("{landed}..HEAD")])?;
+    let err = "Could not count the commits made since the land";
+    let added: usize = n.parse().context(err)?;
+    let (h, c) = (head.describe(), pluralize(added, "commit"));
+    let msg = format!("{h} has moved since that land. Undo will discard {c} made since. Continue?");
+    ensure!(confirm(&msg)?, "Undo cancelled - nothing changed");
+    Ok(cur)
 }
-
-/// Claims a completed marker before moving any history. The CAS means a
-/// concurrent land or undo cannot replace the marker between validation and
-/// reset, and `from_head` makes crash recovery use the exact value the user
-/// approved rather than whatever the branch happens to contain later.
 pub(super) fn begin_completed_undo(
-    recorded: CompletedMarker,
+    old_oid: Option<String>,
+    mut land: CompletedLand,
     from_head: &str,
-) -> Result<UndoTransaction> {
-    let owner = current_worktree_key()?;
-    let landed_head = recorded.landed_head.clone();
-    let (keepalive_ref, create_keepalive) = match recorded.keepalive_ref.clone() {
-        Some(existing) => {
-            if check_ref(&existing).as_deref() != Some(recorded.pre_land_sha.as_str()) {
-                anyhow::bail!("The completed land's keepalive ref moved; undo stopped safely");
-            }
-            (existing, false)
-        }
-        None => (unique_kite_ref("refs/kite/keepalive/undo-"), true),
+) -> Result<UndoTx> {
+    let owner = git::current_worktree_key()?;
+    let create_ka = if land.keepalive_ref.is_empty() {
+        land.keepalive_ref = unique_kite_ref("refs/kite/keepalive/undo-");
+        true
+    } else {
+        let m = "The completed land's keepalive ref moved; undo stopped safely";
+        check_ref(&land.keepalive_ref, &land.pre_land_sha, m)?;
+        false
     };
-    let land = CompletedLand {
-        pre_land_sha: recorded.pre_land_sha,
-        target: recorded.target,
-        owner: recorded.owner,
-        landed_head,
-        keepalive_ref: keepalive_ref.clone(),
+    let mut tx = RefTx::new();
+    let phase = P::Undoing {
+        land: land.clone(),
+        owner: owner.clone(),
+        from_head: from_head.into(),
     };
-    let undoing = AtomicLandRecord {
-        version: LAND_STATE_VERSION,
-        phase: AtomicLandPhase::Undoing {
-            land: land.clone(),
-            owner: owner.clone(),
-            from_head: from_head.to_string(),
-        },
-    };
-    let state_oid = write_land_record(&undoing)?;
-    // The first atomic record supersedes a marker an older Kite kept in config.
-    let replaces_legacy_marker = recorded.state_oid.is_none();
-    let mut edits = vec![match recorded.state_oid {
-        Some(old) => RefEdit::Update {
-            name: LAND_STATE_REF.to_string(),
-            new: state_oid.clone(),
-            old,
-        },
-        None => RefEdit::Create {
-            name: LAND_STATE_REF.to_string(),
-            new: state_oid.clone(),
-        },
-    }];
-    if create_keepalive {
-        edits.push(RefEdit::Create {
-            name: keepalive_ref,
-            new: land.pre_land_sha.clone(),
-        });
+    let state_oid = tx.phase(phase, old_oid.as_deref())?;
+    if create_ka {
+        tx.set(&land.keepalive_ref, &land.pre_land_sha, None);
     }
-    commit_ref_transaction(&edits).context("Could not reserve the completed land for undo")?;
-    if replaces_legacy_marker {
-        clear_legacy_marker_config();
-    }
-
-    Ok(UndoTransaction {
+    let err = "Could not reserve the completed land for undo";
+    tx.commit(old_oid.is_none()).context(err)?;
+    Ok(UndoTx {
         state_oid,
         land,
         owner,
-        from_head: from_head.to_string(),
+        from_head: from_head.into(),
     })
 }
-
-/// Restores exactly the ref value captured by `begin_completed_undo`. Every
-/// ref move is compare-and-swap, so a branch advanced by another worktree or
-/// process survives untouched.
-pub(super) fn restore_completed_land(transaction: &UndoTransaction) -> Result<()> {
-    if transaction.owner != current_worktree_key()? {
-        anyhow::bail!("This undo transaction belongs to another worktree");
-    }
-
-    let pre_land_sha = transaction.land.pre_land_sha.as_str();
-    if transaction.land.target == DETACHED_TARGET {
-        if head_symbolic_ref().is_some() {
-            anyhow::bail!(
-                "This detached undo is no longer on a detached HEAD; the current checkout was left untouched"
-            );
-        }
-        let current = check_ref("HEAD").context("The detached HEAD no longer resolves")?;
-        if current != pre_land_sha {
-            if current != transaction.from_head {
-                anyhow::bail!(
-                    "Detached HEAD moved after undo began; its newer value was left untouched"
-                );
-            }
-            execute_git(&[
-                "update-ref",
-                "--no-deref",
-                "HEAD",
-                pre_land_sha,
-                &transaction.from_head,
-            ])
-            .context("Detached HEAD moved during undo and was left untouched")?;
-        }
-    } else {
-        let branch = transaction.land.target.as_str();
-        let branch_ref = format!("refs/heads/{branch}");
-        if head_symbolic_ref().as_deref() != Some(branch_ref.as_str()) {
-            anyhow::bail!(
-                "This undo is no longer checked out on `{branch}`; the branch was left untouched"
-            );
-        }
-        let current =
-            check_ref(&branch_ref).with_context(|| format!("`{branch}` no longer exists"))?;
-        if current != pre_land_sha {
-            if current != transaction.from_head {
-                anyhow::bail!(
-                    "`{branch}` moved after undo began; its newer value was left untouched"
-                );
-            }
-            execute_git(&[
-                "update-ref",
-                &branch_ref,
-                pre_land_sha,
-                &transaction.from_head,
-            ])
-            .with_context(|| {
-                format!("`{branch}` moved during undo and its newer value was left untouched")
-            })?;
-        }
-    }
-
-    // A two-tree checkout can be repeated after a crash and preserves later
-    // edits, refusing conflicting changes instead of overwriting them.
-    execute_git(&["read-tree", "-m", "-u", &transaction.from_head, pre_land_sha])
-        .context("Could not restore the saved tree without overwriting local changes. Save them outside this worktree or stash them, then rerun `kt undo`")?;
-    Ok(())
-}
-
-pub(super) fn finish_completed_undo(transaction: &UndoTransaction) -> Result<()> {
-    if check_ref(&transaction.land.keepalive_ref).as_deref()
-        != Some(transaction.land.pre_land_sha.as_str())
-    {
-        anyhow::bail!("The completed land's keepalive ref moved; undo state was preserved");
-    }
-
-    let empty = AtomicLandRecord {
-        version: LAND_STATE_VERSION,
-        phase: AtomicLandPhase::Empty,
+pub(super) fn restore_completed_land(tx: &UndoTx) -> Result<()> {
+    let other = "This undo transaction belongs to another worktree";
+    ensure!(tx.owner == git::current_worktree_key()?, "{other}");
+    let (pre, detached) = (
+        tx.land.pre_land_sha.as_str(),
+        tx.land.target == DETACHED_TARGET,
+    );
+    let branch_ref = format!("refs/heads/{}", tx.land.target);
+    let label = format!("`{}`", tx.land.target);
+    let (ref_name, label, expected_sym) = match detached {
+        true => ("HEAD", "Detached HEAD", None),
+        false => (
+            branch_ref.as_str(),
+            label.as_str(),
+            Some(branch_ref.as_str()),
+        ),
     };
-    let empty_oid = write_land_record(&empty)?;
-    let mut edits = vec![
-        RefEdit::Update {
-            name: LAND_STATE_REF.to_string(),
-            new: empty_oid,
-            old: transaction.state_oid.clone(),
-        },
-        RefEdit::Delete {
-            name: transaction.land.keepalive_ref.clone(),
-            old: transaction.land.pre_land_sha.clone(),
-        },
-    ];
-    match check_ref(PRE_LAND_REF) {
-        Some(current) if current == transaction.land.pre_land_sha => {
-            edits.push(RefEdit::Delete {
-                name: PRE_LAND_REF.to_string(),
-                old: current,
-            });
-        }
-        None => {}
-        Some(_) => anyhow::bail!("Kite's rollback ref moved; undo state was preserved"),
+    if git::head_symbolic_ref().as_deref() != expected_sym {
+        let msg = if detached {
+            "This detached undo is no longer on a detached HEAD; the current checkout was left untouched".into()
+        } else {
+            format!("This undo is no longer checked out on {label}; the branch was left untouched")
+        };
+        bail!("{msg}");
     }
-    commit_ref_transaction(&edits)
-        .context("History was restored, but undo state could not be cleared")
-}
-
-/// A recorded land target, which is a branch name or
-/// `DETACHED_TARGET` - never a `Head`, because the commit a detached land
-/// started from is not what the marker keeps.
-pub(super) fn describe_landed_target(landed_target: &str) -> String {
-    if landed_target == DETACHED_TARGET {
-        "a detached HEAD".to_string()
+    let miss = if detached {
+        "The detached HEAD no longer resolves".into()
     } else {
-        format!("`{landed_target}`")
+        format!("{label} no longer exists")
+    };
+    let cur = git::check_ref(ref_name).context(miss)?;
+    if cur != pre {
+        let mv1 = format!("{label} moved after undo began; its newer value was left untouched");
+        ensure!(cur == tx.from_head, "{mv1}");
+        let cmd = ["update-ref", "update-ref --no-deref"][usize::from(detached)];
+        let mv2 = if detached {
+            "Detached HEAD moved during undo and was left untouched".into()
+        } else {
+            format!("{label} moved during undo and its newer value was left untouched")
+        };
+        git::ok(cmd, &[ref_name, pre, &tx.from_head]).context(mv2)?;
     }
+    let m = "Could not restore the saved tree without overwriting local changes. Save them outside this worktree or stash them, then rerun `kt undo`";
+    git::ok("read-tree -m -u", &[&tx.from_head, pre]).context(m)
 }
-
-/// How to get back to where a land happened: its branch, or for a detached
-/// land the commit it left `HEAD` on.
-pub(super) fn recover_landed_target(landed_target: &str, landed_head: &str) -> String {
-    if landed_target == DETACHED_TARGET {
-        format!("Check that commit out again with `git switch --detach {landed_head}`")
-    } else {
-        format!("Run `git switch {landed_target}` first")
-    }
-}
-
-/// Whether this checkout is the one `landing` was started in.
-///
-/// The recorded owner is the checkout's Git directory. Moving the repository,
-/// or reaching it through another mount, changes that path, and then no
-/// checkout matches it again. `HEAD` on the land's own transaction branch
-/// identifies the checkout just as well, so it is accepted once the recorded
-/// directory is gone. While that directory exists it alone is the owner: a
-/// windowed land's private checkout sits on the same branch.
-fn owns_landing(landing: &LandingLand) -> Result<bool> {
-    if landing.owner == current_worktree_key()? {
-        return Ok(true);
-    }
-    Ok(!Path::new(&landing.owner).exists()
-        && head_symbolic_ref().as_deref() == Some(landing.transaction_ref.as_str()))
-}
-
-/// Whether this checkout is the one that has to finish the unfinished land
-/// or undo in `state`.
-fn owns_recovery(state: &PreLandState) -> Result<bool> {
-    match state {
-        PreLandState::InProgress(transaction) => owns_landing(&transaction.landing),
-        _ => Ok(state.recovery_owner() == Some(current_worktree_key()?.as_str())),
-    }
-}
-
-/// Other worktrees can keep working, but only the owner can recover a rewrite.
 pub(crate) fn recovery_blocks_commands() -> Result<bool> {
     let state = pre_land_state();
-    if let PreLandState::Inconsistent(problem) = &state {
-        anyhow::bail!("{problem}. Run `kt undo` to inspect it before doing anything else.");
+    if let S::Inconsistent(p) = &state {
+        bail!("{p}. Run `kt undo` to inspect it before doing anything else.");
     }
-    if owns_recovery(&state)? {
+    if state.owned()? {
         return Ok(true);
     }
-    // No rewrite is unfinished here: a land finished, was rolled back, or
-    // stopped before it began, and only its stashed work is left over.
-    if stash::is_pending()? {
-        anyhow::bail!(
-            "Uncommitted work that `kt land --allow-dirty` set aside is still stashed. Run `kt undo` to restore it before doing anything else."
-        );
-    }
+    let st = "Uncommitted work that `kt land --allow-dirty` set aside is still stashed. Run `kt undo` to restore it before doing anything else.";
+    ensure!(!stash::is_pending()?, "{st}");
     Ok(false)
 }
-
-/// Returns the settled marker it read, which a land then replaces.
 pub(super) fn ensure_no_land_in_progress() -> Result<PreLandState> {
     let state = pre_land_state();
-    if let PreLandState::Inconsistent(problem) = &state {
-        anyhow::bail!(
-            "{problem}. Inspect `{PRE_LAND_REF}` and `{LAND_STATE_REF}` before continuing."
-        );
+    if let S::Inconsistent(p) = &state {
+        bail!("{p}. Inspect `{PRE_LAND_REF}` and `{LAND_STATE_REF}` before continuing.");
     }
     if let Some(owner) = state.recovery_owner() {
-        let location = if owns_recovery(&state)? {
-            "this worktree"
-        } else {
-            "another worktree"
-        };
-        anyhow::bail!(
-            "An earlier `kt land` is still in progress in {location} ({owner}). Run `kt undo` in its worktree before starting another land."
+        let loc = ["another worktree", "this worktree"][usize::from(state.owned()?)];
+        bail!(
+            "An earlier `kt land` is still in progress in {loc} ({owner}). Run `kt undo` in its worktree before starting another land."
         );
     }
     Ok(state)
 }
-
-/// Undoes a failed or interrupted landing attempt, leaving the user exactly
-/// where they started.
-///
-/// Safe by construction: a branch target is only moved by the final step, so
-/// while landing is in progress it still points at every save, and the pre-land
-/// sha holds them for a detached one. A *mixed* reset is deliberate - it clears
-/// the half-staged index but leaves the worktree alone, so files a pre-commit
-/// hook rewrote (a formatter, say) survive.
-pub(super) fn restore_head(target: &Head, pre_land_sha: &str, transaction_ref: &str) -> Result<()> {
-    let transaction_tip = check_ref(transaction_ref);
-    let symbolic_head = head_symbolic_ref();
-    let current_head = check_ref("HEAD");
-    let current_branch = symbolic_head
-        .as_deref()
-        .and_then(|head| head.strip_prefix("refs/heads/"));
-    let on_transaction = symbolic_head.as_deref() == Some(transaction_ref);
-
-    let checkout_is_owned = if on_transaction {
-        true
-    } else {
-        match target {
-            Head::Branch(branch) => {
-                current_branch == Some(branch)
-                    || (current_branch.is_none()
-                        && current_head.as_ref().is_some_and(|head| {
-                            head == pre_land_sha || transaction_tip.as_ref() == Some(head)
-                        }))
-            }
-            Head::Detached(_) => {
-                current_branch.is_none()
-                    && current_head.as_ref().is_some_and(|head| {
-                        head == pre_land_sha || transaction_tip.as_ref() == Some(head)
-                    })
-            }
-        }
-    };
-    if !checkout_is_owned {
-        anyhow::bail!(
-            "This worktree moved away from Kite's recorded land transaction. Its current HEAD was left untouched."
-        );
-    }
-
-    if let Head::Branch(branch) = target {
-        restore_branch_ref(branch, pre_land_sha, transaction_tip.as_deref())?;
-    }
-
-    if on_transaction {
-        if has_head_commit() {
-            execute_git(&["reset", "--mixed", pre_land_sha])?;
+pub(super) fn restore_head(target: &Head, pre: &str, tx_ref: &str) -> Result<()> {
+    let (tx_tip, sym, cur_head) = (
+        git::check_ref(tx_ref),
+        git::head_symbolic_ref(),
+        git::check_ref("HEAD"),
+    );
+    let cur_branch = sym.as_deref().and_then(|h| h.strip_prefix("refs/heads/"));
+    let on_tx = sym.as_deref() == Some(tx_ref);
+    let detached = cur_branch.is_none()
+        && cur_head
+            .as_deref()
+            .is_some_and(|h| h == pre || tx_tip.as_deref() == Some(h));
+    let owned = on_tx
+        || match target {
+            Head::Branch(b) => cur_branch == Some(b.as_str()) || detached,
+            Head::Detached(_) => detached,
+        };
+    let away = "This worktree moved away from Kite's recorded land transaction. Its current HEAD was left untouched.";
+    ensure!(owned, "{away}");
+    if let Head::Branch(b) = target {
+        let r = format!("refs/heads/{b}");
+        let cur = git::check_ref(&r).with_context(|| format!("`{b}` no longer exists"))?;
+        if cur == pre {
+            git::ok("update-ref", &[&r, pre, pre])?;
+        } else if tx_tip.as_deref() == Some(cur.as_str()) {
+            let mv = format!("`{b}` moved again during recovery and was left untouched");
+            git::ok("update-ref", &[&r, pre, &cur]).context(mv)?;
         } else {
-            execute_git(&["read-tree", pre_land_sha])?;
+            bail!(
+                "`{b}` moved to {cur} while Kite was landing. That newer value was left untouched."
+            );
         }
     }
-
+    if on_tx {
+        let cmd = git::check_ref("HEAD").map_or("read-tree", |_| "reset --mixed");
+        git::ok(cmd, &[pre])?;
+    }
+    let co = |args: &[&str]| git::ok("-c core.hooksPath=/dev/null checkout", args);
     match target {
-        Head::Branch(branch) => {
-            if current_branch == Some(branch) {
-                execute_git(&["reset", "--mixed", pre_land_sha])?;
-            } else if branch_checked_out_elsewhere(branch)? {
-                checkout(&["--detach", pre_land_sha])?;
-                say!(
-                    "{} `{branch}` is checked out in another worktree; recovery left this worktree detached at its saved commit",
-                    "·".yellow()
-                );
-            } else {
-                checkout(&[branch])?;
-            }
+        Head::Branch(b) if cur_branch == Some(b.as_str()) => git::ok("reset --mixed", &[pre]),
+        Head::Branch(b) if branch_checked_out_elsewhere(b)? => {
+            co(&["--detach", pre])?;
+            say!(note "`{b}` is checked out in another worktree; recovery left this worktree detached at its saved commit");
+            Ok(())
         }
+        Head::Branch(b) => co(&[b]),
         Head::Detached(_) => {
-            if !on_transaction {
-                execute_git(&["reset", "--mixed", pre_land_sha])?;
+            if !on_tx {
+                git::ok("reset --mixed", &[pre])?;
             }
-            checkout(&["--detach", pre_land_sha])?;
+            co(&["--detach", pre])
         }
     }
-    Ok(())
 }
-
-/// Recovery's checkouts can move files, so they stay checkouts, but a failing
-/// post-checkout hook must not report a finished recovery as failed.
-fn checkout(args: &[&str]) -> Result<String> {
-    let mut command = vec!["-c", "core.hooksPath=/dev/null", "checkout"];
-    command.extend(args);
-    execute_git(&command)
-}
-
-pub(super) fn restore_branch_ref(
-    branch: &str,
-    pre_land_sha: &str,
-    candidate: Option<&str>,
-) -> Result<()> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let current = check_ref(&branch_ref).with_context(|| format!("`{branch}` no longer exists"))?;
-    if current == pre_land_sha {
-        execute_git(&["update-ref", &branch_ref, pre_land_sha, pre_land_sha])?;
-        return Ok(());
-    }
-    if candidate == Some(current.as_str()) {
-        execute_git(&["update-ref", &branch_ref, pre_land_sha, &current]).with_context(|| {
-            format!("`{branch}` moved again during recovery and was left untouched")
-        })?;
-        return Ok(());
-    }
-    anyhow::bail!(
-        "`{branch}` moved to {current} while Kite was landing. That newer value was left untouched."
-    )
-}
-
 pub(super) fn branch_checked_out_elsewhere(branch: &str) -> Result<bool> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let worktrees = execute_git(&["worktree", "list", "--porcelain"])?;
-    Ok(worktrees
+    let r = format!("refs/heads/{branch}");
+    let out = git::run("worktree list --porcelain", &[])?;
+    Ok(out
         .lines()
-        .any(|line| line.strip_prefix("branch ") == Some(branch_ref.as_str())))
+        .any(|l| l.strip_prefix("branch ") == Some(r.as_str())))
 }

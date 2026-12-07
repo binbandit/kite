@@ -1,51 +1,45 @@
-//! Hand a shipped pull request to an agent harness, and close that harness
-//! once the pull request is merged or closed.
+//! Supervise an agent babysitting a PR until the PR is merged or closed.
 
-mod session;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, ValueEnum};
-use colored::*;
 use serde::Deserialize;
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
-use tokio::process::Command;
-use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio::{
+    process::{Child, Command},
+    time::{self, Instant, MissedTickBehavior},
+};
 
 use crate::ui::say;
-use session::{Session, Stop};
 
 const AGENT_ENV: &str = "KITE_AGENT";
+const WINDOWS_EXTENSIONS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+const MEMBER_POLL: Duration = Duration::from_millis(50);
+const TERMINAL_RESET: &str = "\x1b7\x1b[?1049l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[<u\x1b[>4m\x1b[?25h\x1b[0m\r\n";
 
-/// An agent harness that can babysit a pull request. Supporting another one
-/// takes a variant here, its arms in `program` and `args`, and its flag in
-/// `AgentFlags`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Agent {
     Claude,
     Codex,
 }
-
 impl Agent {
     fn program(self) -> &'static str {
         match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
         }
     }
-
-    /// Arguments that open an interactive session with `prompt` as its first message.
     fn args(self, prompt: &str) -> Vec<String> {
-        match self {
-            Agent::Claude | Agent::Codex => vec![prompt.to_string()],
-        }
+        vec![prompt.into()]
     }
 }
-
-/// One flag per agent, for `kt ship --babysit --claude`.
 #[derive(Args, Debug, Default)]
 #[group(multiple = false)]
 pub(crate) struct AgentFlags {
@@ -56,119 +50,77 @@ pub(crate) struct AgentFlags {
     #[arg(long, requires = "babysit")]
     codex: bool,
 }
-
 impl AgentFlags {
     pub(crate) fn chosen(&self) -> Option<Agent> {
-        [(self.claude, Agent::Claude), (self.codex, Agent::Codex)]
-            .into_iter()
-            .find_map(|(set, agent)| set.then_some(agent))
+        self.claude
+            .then_some(Agent::Claude)
+            .or_else(|| self.codex.then_some(Agent::Codex))
     }
 }
-
-/// The agent chosen for `--babysit`, found on `PATH` before anything ships.
-pub(crate) struct Harness {
-    agent: Agent,
-    program: PathBuf,
-}
-
+pub(crate) struct Harness(Agent, PathBuf);
 impl Harness {
     pub(crate) fn locate(flag: Option<Agent>) -> Result<Self> {
         let agent = choose_agent(flag, env::var(AGENT_ENV).ok().as_deref())?;
-        let program = find_program(&launch_names(agent.program()), env::var_os("PATH"))
-            .with_context(|| {
-                format!(
-                    "`{}` was not found on PATH. Install it, or choose another agent: {}.",
-                    agent.program(),
-                    agent_flags()
-                )
-            })?;
-        Ok(Self { agent, program })
+        let name = agent.program();
+        let miss = || {
+            format!(
+                "`{name}` was not found on PATH. Install it, or choose another agent: {}.",
+                agent_flags()
+            )
+        };
+        let program = find_program(&launch_names(name), env::var_os("PATH")).with_context(miss)?;
+        Ok(Self(agent, program))
     }
-
-    /// Runs the agent in this terminal until it exits, the pull request is
-    /// merged or closed, or Kite is told to stop.
     pub(crate) async fn babysit(self, url: &str) -> Result<()> {
-        let name = self.agent.program();
-        say!(
-            "{} Babysitting {url} with {name}. Kite closes it once the pull request is merged or closed.",
-            "·".cyan()
-        );
-        // Registered before the agent starts, so no signal can end Kite
-        // without it stopping the agent first.
-        let mut stop = StopSignals::register()?;
-        let args = self.agent.args(&babysit_prompt(url));
-        match supervise(&self.program, &args, url, &Watch::github(), stop.recv()).await? {
-            Ending::AgentExited {
-                status,
-                closed_leftovers,
-            } => {
-                // Said because nobody asked for it: the user quit the agent,
-                // not the server it had started for them.
-                let leftovers = if closed_leftovers {
-                    " and closed what it left running"
-                } else {
-                    ""
-                };
-                if !status.success() {
-                    anyhow::bail!(
-                        "{name} failed ({status}), so Kite stopped babysitting {url}{leftovers}."
-                    );
-                }
-                say!(
-                    "{} {name} exited; stopped babysitting {url}{leftovers}",
-                    "·".dimmed()
-                );
+        let name = self.0.program();
+        say!(info "Babysitting {url} with {name}. Kite closes it once the pull request is merged or closed.");
+        let mut stop = platform::StopSignals::register()?;
+        let args = self.0.args(&babysit_prompt(url));
+        let s = Duration::from_secs;
+        let watch = Watch {
+            gh: OsString::from("gh"),
+            poll: s(30),
+            timeout: s(20),
+            grace: s(5),
+            tty: true,
+        };
+        match supervise(&self.1, &args, url, &watch, stop.recv()).await? {
+            Ending::AgentExited(status, left) => {
+                let extra = ["", " and closed what it left running"][usize::from(left)];
+                let msg =
+                    format!("{name} failed ({status}), so Kite stopped babysitting {url}{extra}.");
+                ensure!(status.success(), "{msg}");
+                say!(dim "{name} exited; stopped babysitting {url}{extra}");
                 Ok(())
             }
             Ending::PullRequest(ending) => {
-                say!("{} {url} {ending}. Closed {name}.", "✓".green());
+                say!(ok "{url} {ending}. Closed {name}.");
                 Ok(())
             }
-            Ending::Interrupted => anyhow::bail!("Interrupted. Closed {name}."),
+            Ending::Interrupted => bail!("Interrupted. Closed {name}."),
         }
     }
 }
-
-/// How Kite watches the pull request and stops the agent.
 struct Watch {
     gh: OsString,
-    interval: Duration,
-    /// How long one `gh` lookup may take before it is killed and retried.
-    lookup_timeout: Duration,
-    /// How long the agent gets to restore the terminal and exit before it is killed.
+    poll: Duration,
+    timeout: Duration,
     grace: Duration,
-    /// Whether the agent is handed the terminal as the foreground job.
-    terminal: bool,
+    tty: bool,
 }
-
-impl Watch {
-    fn github() -> Self {
-        Self {
-            gh: OsString::from("gh"),
-            interval: Duration::from_secs(30),
-            lookup_timeout: Duration::from_secs(20),
-            grace: Duration::from_secs(5),
-            terminal: true,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Ending {
-    /// The agent exited on its own.
-    AgentExited {
-        status: ExitStatus,
-        /// Something it had started was still running, and Kite closed it.
-        closed_leftovers: bool,
-    },
-    /// The pull request was merged or closed, and the agent was closed.
+    AgentExited(ExitStatus, bool),
     PullRequest(&'static str),
-    /// `stop` finished first, and the agent was closed.
     Interrupted,
 }
-
-/// Runs the agent until it exits, the pull request is merged or closed, or
-/// `stop` finishes. The terminal is back in Kite's hands when this returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    AlreadyGone,
+    #[cfg(unix)]
+    Exited,
+    Killed,
+}
 async fn supervise(
     program: &Path,
     args: &[String],
@@ -176,111 +128,80 @@ async fn supervise(
     watch: &Watch,
     stop: impl Future<Output = ()>,
 ) -> Result<Ending> {
-    let mut session = Session::start(program, args, watch.terminal)?;
+    let mut session = platform::Session::start(program, args, watch.tty)?;
     let mut ending = {
-        let exited = session.wait();
-        let closed = wait_until_closed(url, watch);
+        let (exited, closed) = (session.wait(), wait_until_closed(url, watch));
         tokio::pin!(exited, closed, stop);
-        // A stop is heeded before anything else that happened with it:
-        // following a suspended agent could otherwise stop Kite again.
         tokio::select! {
             biased;
             () = &mut stop => Ending::Interrupted,
-            status = &mut exited => Ending::AgentExited {
-                status: status?,
-                closed_leftovers: false,
-            },
+            status = &mut exited => Ending::AgentExited(status?, false),
             ending = &mut closed => Ending::PullRequest(ending),
         }
     };
-    // Leaving the block above dropped any `gh` lookup still running, which
-    // kills it. Whatever the agent left running when it quit is closed too,
-    // as it would otherwise keep the terminal where no key reaches Kite.
     let stopped = session.stop(watch.grace).await;
     session.restore_terminal(stopped.as_ref().ok().copied());
     let stopped = stopped.context("Could not stop the agent")?;
-    // The agent itself had exited, so whatever was stopped is what it left.
-    if let Ending::AgentExited {
-        closed_leftovers, ..
-    } = &mut ending
-    {
+    if let Ending::AgentExited(_, closed_leftovers) = &mut ending {
         *closed_leftovers = stopped != Stop::AlreadyGone;
     }
     Ok(ending)
 }
-
 fn choose_agent(flag: Option<Agent>, configured: Option<&str>) -> Result<Agent> {
     if let Some(agent) = flag {
         return Ok(agent);
     }
     let flags = agent_flags();
-    match configured.map(str::trim).filter(|name| !name.is_empty()) {
-        None => Err(anyhow!(
+    match configured.map(str::trim).filter(|n| !n.is_empty()) {
+        None => bail!(
             "Choose the agent to babysit with: {flags}. To make one the default, set {AGENT_ENV} to its name."
-        )),
-        Some(name) => Agent::from_str(name, true).map_err(|_| {
-            anyhow!(
+        ),
+        Some(name) => {
+            let err = format!(
                 "{AGENT_ENV} is `{name}`, which is not a supported agent. Choose one of: {flags}."
-            )
-        }),
+            );
+            Agent::from_str(name, true).map_err(|_| anyhow!(err))
+        }
     }
 }
-
 fn agent_flags() -> String {
-    Agent::value_variants()
+    let fs: Vec<_> = Agent::value_variants()
         .iter()
-        .map(|agent| format!("--{}", agent.program()))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|a| format!("--{}", a.program()))
+        .collect();
+    fs.join(", ")
 }
-
-/// Extensions Windows can launch directly, in its default `PATHEXT` order.
-/// npm installs agents such as Codex as `codex.cmd`.
-const WINDOWS_EXTENSIONS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
-
-/// The file names `name` can be launched as on this platform.
 fn launch_names(name: &str) -> Vec<String> {
     if cfg!(windows) {
         with_extensions(name, &WINDOWS_EXTENSIONS)
     } else {
-        vec![name.to_string()]
+        vec![name.into()]
     }
 }
-
-fn with_extensions(name: &str, extensions: &[&str]) -> Vec<String> {
-    extensions
-        .iter()
-        .map(|extension| format!("{name}{extension}"))
-        .collect()
+fn with_extensions(name: &str, exts: &[&str]) -> Vec<String> {
+    exts.iter().map(|e| format!("{name}{e}")).collect()
 }
-
-/// The first file on `path` named one of `names` that can be launched.
 fn find_program(names: &[String], path: Option<OsString>) -> Option<PathBuf> {
     env::split_paths(&path?)
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| launchable(candidate))
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| launchable(p))
 }
-
-/// Whether the system would run the file: on Unix, only one marked
-/// executable.
 #[cfg(unix)]
 pub(crate) fn launchable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    let exec = |f: std::fs::Metadata| {
+        f.is_file() && std::os::unix::fs::PermissionsExt::mode(&f.permissions()) & 0o111 != 0
+    };
+    std::fs::metadata(path).is_ok_and(exec)
 }
-
 #[cfg(windows)]
 pub(crate) fn launchable(path: &Path) -> bool {
     path.is_file()
 }
-
 fn babysit_prompt(url: &str) -> String {
     format!(
         "Use the `babysit-pr` skill from bin-stack to babysit {url}. If that skill is not installed, say so and suggest `npx skills add binbandit/bin-stack --skill babysit-pr`."
     )
 }
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 enum PrState {
@@ -288,575 +209,705 @@ enum PrState {
     Merged,
     Closed,
 }
-
 impl PrState {
-    /// Why babysitting ends, or `None` while the pull request is still open.
     fn ending(self) -> Option<&'static str> {
         match self {
-            PrState::Open => None,
-            PrState::Merged => Some("was merged"),
-            PrState::Closed => Some("was closed without merging"),
+            Self::Open => None,
+            Self::Merged => Some("was merged"),
+            Self::Closed => Some("was closed without merging"),
         }
     }
 }
-
-/// Waits until GitHub reports the pull request merged or closed, and says which.
 async fn wait_until_closed(url: &str, watch: &Watch) -> &'static str {
-    let mut ticks = time::interval_at(Instant::now() + watch.interval, watch.interval);
+    let mut ticks = time::interval_at(Instant::now() + watch.poll, watch.poll);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        // A failed or stalled lookup is retried on the next tick. A network
-        // blip must not end the session the user is working in.
-        let lookup = pull_request_state(&watch.gh, url);
-        if let Ok(Ok(state)) = time::timeout(watch.lookup_timeout, lookup).await
+        if let Ok(Ok(state)) =
+            time::timeout(watch.timeout, pull_request_state(&watch.gh, url)).await
             && let Some(ending) = state.ending()
         {
             return ending;
         }
     }
 }
-
-/// Asks `gh` for the pull request's state. Dropping this future, on a
-/// timeout or when babysitting ends, kills `gh`.
 async fn pull_request_state(gh: &OsStr, url: &str) -> Result<PrState> {
-    let output = Command::new(gh)
-        .args(["pr", "view", url, "--json", "state"])
+    let mut c = Command::new(gh);
+    c.args(["pr", "view", url, "--json", "state"])
         .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("Could not run GitHub CLI")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "GitHub CLI error: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    parse_state(&String::from_utf8_lossy(&output.stdout))
+        .kill_on_drop(true);
+    let out = c.output().await.context("Could not run GitHub CLI")?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "GitHub CLI error: {}", err.trim());
+    parse_state(&String::from_utf8_lossy(&out.stdout))
 }
-
 fn parse_state(raw: &str) -> Result<PrState> {
     #[derive(Deserialize)]
     struct View {
         state: PrState,
     }
-    let view: View = serde_json::from_str(raw)
-        .context("Could not read the pull request state from GitHub CLI")?;
-    Ok(view.state)
+    let err = "Could not read the pull request state from GitHub CLI";
+    serde_json::from_str::<View>(raw)
+        .map(|v| v.state)
+        .context(err)
 }
-
-/// Interrupt, terminate, and hangup signals, which end babysitting early.
+fn write_terminal_reset() {
+    let mut o = io::stdout().lock();
+    let _ = o
+        .write_all(TERMINAL_RESET.as_bytes())
+        .and_then(|()| o.flush());
+}
 #[cfg(unix)]
-struct StopSignals([tokio::signal::unix::Signal; 3]);
+mod platform {
+    use super::*;
+    use tokio::signal::unix::{Signal, SignalKind, signal};
 
-#[cfg(unix)]
-impl StopSignals {
-    fn register() -> Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        let watch = |kind| signal(kind).context("Could not watch for interrupts");
-        Ok(Self([
-            watch(SignalKind::interrupt())?,
-            watch(SignalKind::terminate())?,
-            watch(SignalKind::hangup())?,
-        ]))
-    }
-
-    async fn recv(&mut self) {
-        let [interrupt, terminate, hangup] = &mut self.0;
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-            _ = hangup.recv() => {}
+    pub(super) struct StopSignals([Signal; 3]);
+    impl StopSignals {
+        pub(super) fn register() -> Result<Self> {
+            let s = |k| signal(k).context("Could not watch for interrupts");
+            Ok(Self([
+                s(SignalKind::interrupt())?,
+                s(SignalKind::terminate())?,
+                s(SignalKind::hangup())?,
+            ]))
+        }
+        pub(super) async fn recv(&mut self) {
+            let [a, b, c] = &mut self.0;
+            tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
         }
     }
-}
-
-#[cfg(windows)]
-struct StopSignals(tokio::signal::windows::CtrlC);
-
-#[cfg(windows)]
-impl StopSignals {
-    fn register() -> Result<Self> {
-        Ok(Self(
-            tokio::signal::windows::ctrl_c().context("Could not watch for interrupts")?,
-        ))
+    pub(super) struct Session {
+        child: Child,
+        group: libc::pid_t,
+        tty: Option<(Option<libc::termios>, libc::pid_t, bool)>,
+        changes: Signal,
+        ended: bool,
     }
-
-    async fn recv(&mut self) {
-        self.0.recv().await;
+    impl Session {
+        pub(super) fn start(program: &Path, args: &[String], use_terminal: bool) -> Result<Self> {
+            let is_tty = use_terminal && unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+            let mut tty = is_tty.then(|| {
+                let mut m = std::mem::MaybeUninit::<libc::termios>::uninit();
+                let ok = unsafe { libc::tcgetattr(libc::STDIN_FILENO, m.as_mut_ptr()) } == 0;
+                (
+                    ok.then(|| unsafe { m.assume_init() }),
+                    unsafe { libc::getpgrp() },
+                    false,
+                )
+            });
+            let changes = signal(SignalKind::child()).context("Could not watch the agent")?;
+            let mut cmd = Command::new(program);
+            cmd.args(args).process_group(0).kill_on_drop(true);
+            if let Some((_, _, handed)) = tty.as_mut().filter(|(_, k, _)| is_fg(*k)) {
+                *handed = true;
+                // SAFETY: only async-signal-safe calls before exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        set_fg_pgrp(libc::getpgrp());
+                        Ok(())
+                    });
+                }
+            }
+            let child = cmd.spawn().map_err(|err| {
+                restore_tty(&mut tty, false);
+                anyhow::Error::new(err).context(format!("Could not start {}", program.display()))
+            })?;
+            let pid = child.id().and_then(|p| libc::pid_t::try_from(p).ok());
+            let group = pid.context("The agent exited before Kite could watch it")?;
+            Ok(Self {
+                child,
+                group,
+                tty,
+                changes,
+                ended: false,
+            })
+        }
+        pub(super) async fn wait(&mut self) -> Result<ExitStatus> {
+            loop {
+                tokio::select! {
+                    status = self.child.wait() => return status.context("Could not wait for the agent"),
+                    _ = self.changes.recv() => self.follow_suspend(),
+                }
+            }
+        }
+        pub(super) async fn stop(&mut self, grace: Duration) -> Result<Stop> {
+            if !group_alive(self.group) || !self.signal(libc::SIGTERM) {
+                self.ended = true;
+                return Ok(Stop::AlreadyGone);
+            }
+            self.signal(libc::SIGCONT);
+            if time::timeout(grace, self.exit()).await.is_ok() {
+                return Ok(Stop::Exited);
+            }
+            self.signal(libc::SIGKILL);
+            self.exit().await?;
+            Ok(Stop::Killed)
+        }
+        pub(super) fn restore_terminal(&mut self, stop: Option<Stop>) {
+            restore_tty(&mut self.tty, stop == Some(Stop::Killed));
+        }
+        async fn exit(&mut self) -> Result<()> {
+            self.child
+                .wait()
+                .await
+                .context("Could not wait for the agent")?;
+            while group_alive(self.group) {
+                time::sleep(MEMBER_POLL).await;
+            }
+            self.ended = true;
+            Ok(())
+        }
+        fn signal(&self, sig: libc::c_int) -> bool {
+            !self.ended && unsafe { libc::kill(-self.group, sig) } == 0
+        }
+        fn follow_suspend(&mut self) {
+            if self.tty.is_none() {
+                return;
+            }
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let flags = libc::WSTOPPED | libc::WNOHANG;
+            let rc =
+                unsafe { libc::waitid(libc::P_PID, self.group as libc::id_t, &mut info, flags) };
+            if rc != 0 || info.si_signo != libc::SIGCHLD {
+                return;
+            }
+            restore_tty(&mut self.tty, false);
+            unsafe { libc::kill(0, libc::SIGTSTP) };
+            if let Some((_, kite, handed)) = &mut self.tty
+                && is_fg(*kite)
+            {
+                set_fg_pgrp(self.group);
+                *handed = true;
+            }
+            unsafe { libc::kill(-self.group, libc::SIGCONT) };
+        }
+    }
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if !self.ended && group_alive(self.group) {
+                self.signal(libc::SIGKILL);
+            }
+            self.restore_terminal(None);
+        }
+    }
+    fn is_fg(kite: libc::pid_t) -> bool {
+        unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == kite }
+    }
+    fn restore_tty(tty: &mut Option<(Option<libc::termios>, libc::pid_t, bool)>, reset: bool) {
+        let Some((modes, kite, handed)) = tty else {
+            return;
+        };
+        if std::mem::take(handed) {
+            set_fg_pgrp(*kite);
+        }
+        if !is_fg(*kite) {
+            return;
+        }
+        if let Some(m) = modes {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, m) };
+        }
+        if reset && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1 {
+            write_terminal_reset();
+        }
+    }
+    fn set_fg_pgrp(pgrp: libc::pid_t) {
+        unsafe {
+            let (mut block, mut prev) = (std::mem::zeroed(), std::mem::zeroed());
+            libc::sigemptyset(&mut block);
+            libc::sigaddset(&mut block, libc::SIGTTOU);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut prev);
+            libc::tcsetpgrp(libc::STDIN_FILENO, pgrp);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &prev, std::ptr::null_mut());
+        }
+    }
+    fn group_alive(group: libc::pid_t) -> bool {
+        unsafe { libc::kill(-group, 0) == 0 && has_live_member(group) }
+    }
+    #[cfg(target_os = "linux")]
+    fn has_live_member(group: libc::pid_t) -> bool {
+        let live = |p: std::fs::DirEntry| {
+            p.file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                && std::fs::read_to_string(p.path().join("stat"))
+                    .is_ok_and(|s| running_in_group(&s, group))
+        };
+        std::fs::read_dir("/proc").map_or(true, |procs| procs.flatten().any(live))
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn has_live_member(_: libc::pid_t) -> bool {
+        true
+    }
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn running_in_group(stat: &str, group: libc::pid_t) -> bool {
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let num = |i: usize| f.get(i).and_then(|s| s.parse::<i64>().ok());
+        num(2) == Some(i64::from(group))
+            && match f.first() {
+                Some(&("Z" | "X" | "x")) => num(17).is_some_and(|t| t > 1),
+                Some(_) => true,
+                None => false,
+            }
+    }
+}
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::{
+        ffi::c_void,
+        mem::{size_of, zeroed},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+        System::{
+            Console::{
+                CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
+                STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+            },
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            },
+            Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        },
+    };
+    pub(super) struct StopSignals(tokio::signal::windows::CtrlC);
+    impl StopSignals {
+        pub(super) fn register() -> Result<Self> {
+            let s = tokio::signal::windows::ctrl_c().context("Could not watch for interrupts")?;
+            Ok(Self(s))
+        }
+        pub(super) async fn recv(&mut self) {
+            self.0.recv().await;
+        }
+    }
+    pub(super) struct Session {
+        child: Child,
+        job: HANDLE,
+        console: Option<(Option<CONSOLE_MODE>, Option<CONSOLE_MODE>)>,
+    }
+    impl Session {
+        pub(super) fn start(program: &Path, args: &[String], use_terminal: bool) -> Result<Self> {
+            let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            let job_err = || {
+                format!(
+                    "Could not create a job for the agent: {}",
+                    io::Error::last_os_error()
+                )
+            };
+            ensure!(!job.is_null(), "{}", job_err());
+            let mut lim = unsafe { zeroed::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() };
+            lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let sz = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            let ptr = ptr::from_ref(&lim).cast::<c_void>();
+            let ok =
+                unsafe { SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, sz) }
+                    != 0;
+            if !ok {
+                let msg = job_err();
+                unsafe { CloseHandle(job) };
+                bail!("{msg}");
+            }
+            let console = use_terminal.then(|| (mode(STD_INPUT_HANDLE), mode(STD_OUTPUT_HANDLE)));
+            let mut c = Command::new(program);
+            c.args(args)
+                .creation_flags(CREATE_SUSPENDED)
+                .kill_on_drop(true);
+            let child = c.spawn().map_err(|e| {
+                unsafe { CloseHandle(job) };
+                anyhow::Error::new(e).context(format!("Could not start {}", program.display()))
+            })?;
+            let s = Self {
+                child,
+                job,
+                console,
+            };
+            let proc = s
+                .child
+                .raw_handle()
+                .context("Could not add the agent to its job")?;
+            let ok = unsafe { AssignProcessToJobObject(s.job, proc) } != 0;
+            let msg = format!(
+                "Could not add the agent to its job: {}",
+                io::Error::last_os_error()
+            );
+            ensure!(ok, "{msg}");
+            resume(&s.child).context("Could not start the agent")?;
+            Ok(s)
+        }
+        pub(super) async fn wait(&mut self) -> Result<ExitStatus> {
+            self.child
+                .wait()
+                .await
+                .context("Could not wait for the agent")
+        }
+        pub(super) async fn stop(&mut self, _: Duration) -> Result<Stop> {
+            if !has_processes(self.job) {
+                return Ok(Stop::AlreadyGone);
+            }
+            unsafe { TerminateJobObject(self.job, 1) };
+            self.wait().await?;
+            while has_processes(self.job) {
+                time::sleep(MEMBER_POLL).await;
+            }
+            Ok(Stop::Killed)
+        }
+        pub(super) fn restore_terminal(&mut self, stop: Option<Stop>) {
+            let Some((in_m, out_m)) = self.console else {
+                return;
+            };
+            if stop == Some(Stop::Killed)
+                && mode(STD_OUTPUT_HANDLE)
+                    .is_some_and(|m| m & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0)
+            {
+                write_terminal_reset();
+            }
+            for (h, saved) in [(STD_INPUT_HANDLE, in_m), (STD_OUTPUT_HANDLE, out_m)] {
+                if let Some(m) = saved {
+                    unsafe { SetConsoleMode(GetStdHandle(h), m) };
+                }
+            }
+        }
+    }
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                TerminateJobObject(self.job, 1);
+                CloseHandle(self.job);
+            }
+            self.restore_terminal(None);
+        }
+    }
+    fn has_processes(job: HANDLE) -> bool {
+        unsafe {
+            let mut info = zeroed::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>();
+            let ptr = ptr::from_mut(&mut info).cast::<c_void>();
+            let sz = size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+            let cls = JobObjectBasicAccountingInformation;
+            QueryInformationJobObject(job, cls, ptr, sz, ptr::null_mut()) != 0
+                && info.ActiveProcesses > 0
+        }
+    }
+    fn resume(child: &Child) -> io::Result<()> {
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("the agent already exited"))?;
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut resumed = 0;
+        unsafe {
+            let mut e = zeroed::<THREADENTRY32>();
+            e.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snap, &mut e) != 0;
+            while more {
+                if e.th32OwnerProcessID == pid {
+                    let t = OpenThread(THREAD_SUSPEND_RESUME, 0, e.th32ThreadID);
+                    if !t.is_null() {
+                        resumed += usize::from(ResumeThread(t) != u32::MAX);
+                        CloseHandle(t);
+                    }
+                }
+                more = Thread32Next(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+        }
+        (resumed > 0)
+            .then_some(())
+            .ok_or_else(|| io::Error::other("its suspended thread could not be resumed"))
+    }
+    fn mode(handle: STD_HANDLE) -> Option<CONSOLE_MODE> {
+        let mut m = 0;
+        (unsafe { GetConsoleMode(GetStdHandle(handle), &mut m) } != 0).then_some(m)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::test_support::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
+    const URL: &str = "https://example.invalid/pull/1";
 
     #[test]
-    fn every_agent_opens_an_interactive_session_with_the_babysit_prompt() {
-        let prompt = babysit_prompt("https://github.com/o/r/pull/7");
-        assert!(prompt.contains("`babysit-pr` skill"));
-        assert!(prompt.contains("https://github.com/o/r/pull/7"));
-        assert_eq!(Agent::Claude.program(), "claude");
-        assert_eq!(Agent::Codex.program(), "codex");
-        for agent in Agent::value_variants() {
-            assert_eq!(agent.args(&prompt), vec![prompt.clone()]);
+    fn agent_selection_lookup_and_pr_state_parsing() {
+        let p = babysit_prompt("https://github.com/o/r/pull/7");
+        assert!(p.contains("`babysit-pr` skill") && p.contains("https://github.com/o/r/pull/7"));
+        assert!(Agent::Claude.program() == "claude" && Agent::Codex.program() == "codex");
+        for a in Agent::value_variants() {
+            assert_eq!(a.args(&p), [p.as_str()]);
         }
-    }
-
-    #[test]
-    fn each_agent_flag_chooses_its_agent() {
-        let flags = |claude, codex| AgentFlags { claude, codex }.chosen();
-        assert_eq!(flags(true, false), Some(Agent::Claude));
-        assert_eq!(flags(false, true), Some(Agent::Codex));
-        assert_eq!(flags(false, false), None);
-    }
-
-    #[test]
-    fn flag_beats_the_configured_agent() {
+        let fl = |claude, codex| AgentFlags { claude, codex }.chosen();
+        assert!(fl(true, false) == Some(Agent::Claude) && fl(false, true) == Some(Agent::Codex));
+        assert_eq!(AgentFlags::default().chosen(), None);
         assert_eq!(
             choose_agent(Some(Agent::Codex), Some("claude")).unwrap(),
             Agent::Codex
         );
         assert_eq!(choose_agent(None, Some(" Codex ")).unwrap(), Agent::Codex);
-    }
-
-    #[test]
-    fn without_a_flag_or_configured_agent_kite_asks_for_one() {
-        for configured in [None, Some(""), Some("gpt")] {
-            let error = choose_agent(None, configured).unwrap_err().to_string();
-            assert!(error.contains("--claude, --codex"), "{error}");
-            assert!(error.contains("KITE_AGENT"), "{error}");
+        for cfg in [None, Some(""), Some("gpt")] {
+            let e = efmt(choose_agent(None, cfg));
+            assert!(
+                e.contains("--claude, --codex") && e.contains("KITE_AGENT"),
+                "{e}"
+            );
         }
-        let error = choose_agent(None, Some("gpt")).unwrap_err().to_string();
-        assert!(error.contains("KITE_AGENT is `gpt`"), "{error}");
-    }
-
-    /// Writes a program that a test is about to run, through a child process.
-    /// Written from here, the file would for a moment be open for writing in
-    /// this process. A test on another thread that forks in that moment hands
-    /// the open file to its child, and until that child runs its own program
-    /// Linux refuses to run the file: "Text file busy".
-    #[cfg(unix)]
-    fn executable(path: &Path, script: &str) {
-        let written = std::process::Command::new("sh")
-            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
-            .arg(script)
-            .arg(path)
-            .status()
-            .unwrap();
-        assert!(written.success());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn find_program_skips_what_it_cannot_launch() {
-        let dirs: Vec<_> = (0..3).map(|_| TempDir::new("kite-babysit-path")).collect();
-        fs::create_dir(dirs[0].path.join("codex")).unwrap();
-        fs::write(dirs[1].path.join("codex"), "").unwrap();
-        executable(&dirs[2].path.join("codex"), "#!/bin/sh\n");
-        let path = env::join_paths(dirs.iter().map(|dir| &dir.path)).unwrap();
-
-        let names = launch_names("codex");
-        assert_eq!(
-            find_program(&names, Some(path.clone())),
-            Some(dirs[2].path.join("codex"))
-        );
-        assert_eq!(find_program(&launch_names("claude"), Some(path)), None);
-        assert_eq!(find_program(&names, None), None);
-    }
-
-    #[test]
-    fn windows_lookup_finds_npm_command_shims_in_path_order() {
-        let first = TempDir::new("kite-babysit-npm");
-        let second = TempDir::new("kite-babysit-native");
-        let launchable_file = |path: PathBuf| {
+        ehas(choose_agent(None, Some("gpt")), "KITE_AGENT is `gpt`");
+        let a = TempDir::new("kite-babysit-npm");
+        let b = TempDir::new("kite-babysit-native");
+        let mk = |d: &Path, n: &str| {
             #[cfg(unix)]
-            executable(&path, "");
+            write_exec(d, n, "");
             #[cfg(windows)]
-            fs::write(&path, "").unwrap();
+            d.write(n, "");
         };
-        launchable_file(first.path.join("codex.cmd"));
-        launchable_file(second.path.join("codex.exe"));
-        let path = env::join_paths([&first.path, &second.path]).unwrap();
+        mk(&a, "codex.cmd");
+        mk(&b, "codex.exe");
+        let path = env::join_paths([&a.path, &b.path]).unwrap();
         let names = with_extensions("codex", &WINDOWS_EXTENSIONS);
-
-        assert_eq!(
-            find_program(&names, Some(path.clone())),
-            Some(first.path.join("codex.cmd"))
-        );
-        launchable_file(first.path.join("codex.exe"));
-        assert_eq!(
-            find_program(&names, Some(path)),
-            Some(first.path.join("codex.exe"))
-        );
+        let got = find_program(&names, Some(path.clone()));
+        assert_eq!(got, Some(a.join("codex.cmd")));
+        mk(&a, "codex.exe");
+        assert_eq!(find_program(&names, Some(path)), Some(a.join("codex.exe")));
         if cfg!(windows) {
             assert_eq!(launch_names("codex"), names);
         }
+        for (raw, want) in [
+            (r#"{"state":"OPEN"}"#, None),
+            (r#"{"state":"MERGED"}"#, Some("was merged")),
+            (r#"{"state":"CLOSED"}"#, Some("was closed without merging")),
+        ] {
+            assert_eq!(parse_state(raw).unwrap().ending(), want);
+        }
+        assert!(parse_state(r#"{"state":"DRAFT"}"#).is_err() && parse_state("").is_err());
     }
 
-    #[test]
-    fn only_a_merged_or_closed_pull_request_ends_babysitting() {
-        let state = |raw| parse_state(raw).unwrap();
-        assert_eq!(state(r#"{"state":"OPEN"}"#).ending(), None);
-        assert_eq!(state(r#"{"state":"MERGED"}"#).ending(), Some("was merged"));
-        assert_eq!(
-            state(r#"{"state":"CLOSED"}"#).ending(),
-            Some("was closed without merging")
-        );
-    }
-
-    #[test]
-    fn unreadable_state_is_an_error_not_an_ending() {
-        assert!(parse_state(r#"{"state":"DRAFT"}"#).is_err());
-        assert!(parse_state("").is_err());
-    }
-
-    /// Supervises fake agents and a fake `gh` on fast timings.
     #[cfg(unix)]
-    mod supervision {
-        use super::*;
-        use std::time::Instant;
-
-        const URL: &str = "https://example.invalid/pull/1";
-
-        struct Fakes {
-            dir: TempDir,
-        }
-
-        impl Fakes {
-            fn new() -> Self {
-                Self {
-                    dir: TempDir::new("kite-babysit-fakes"),
-                }
-            }
-
-            fn path(&self, name: &str) -> PathBuf {
-                self.dir.path.join(name)
-            }
-
-            fn script(&self, name: &str, body: &str) -> PathBuf {
-                let path = self.path(name);
-                executable(&path, &format!("#!/bin/sh\n{body}\n"));
-                path
-            }
-
-            /// A `gh` that hangs on its first `hanging` calls, recording the
-            /// pid of each hung call, then reports `state`.
-            fn gh(&self, hanging: usize, state: &str) -> Watch {
-                let gh = self.script(
-                    "gh",
-                    &format!(
-                        r#"dir=$(dirname "$0")
-echo call >> "$dir/gh-calls"
-if [ "$(wc -l < "$dir/gh-calls")" -le {hanging} ]; then
-  echo $$ >> "$dir/gh-hung"
-  exec sleep 600
-fi
-printf '{{"state":"{state}"}}\n'"#
-                    ),
-                );
-                Watch {
-                    gh: gh.into_os_string(),
-                    interval: Duration::from_millis(100),
-                    // Long enough for the fake `gh` to start and record
-                    // itself on a machine busy with the rest of the suite.
-                    lookup_timeout: Duration::from_secs(3),
-                    grace: Duration::from_millis(500),
-                    terminal: false,
-                }
-            }
-
-            fn pids(&self, name: &str) -> Vec<i32> {
-                fs::read_to_string(self.path(name))
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|line| line.trim().parse().unwrap())
-                    .collect()
-            }
-
-            fn read(&self, name: &str) -> String {
-                fs::read_to_string(self.path(name)).unwrap_or_default()
-            }
-        }
-
-        /// Whether `pid` is still running, counting an unreaped zombie as gone.
-        fn running(pid: i32) -> bool {
-            let output = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap();
-            let state = String::from_utf8_lossy(&output.stdout);
-            !state.trim().is_empty() && !state.trim().starts_with('Z')
-        }
-
-        async fn gone(pid: i32) -> bool {
-            for _ in 0..40 {
-                if !running(pid) {
-                    return true;
-                }
-                time::sleep(Duration::from_millis(50)).await;
-            }
-            false
-        }
-
-        async fn after(delay: Duration) {
-            time::sleep(delay).await;
-        }
-
-        async fn until_file(path: PathBuf) {
-            while !path.exists() {
-                time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-
-        /// Until a `gh` lookup has stalled and recorded its pid.
-        async fn until_a_lookup_hangs(fakes: &Fakes) {
-            while fakes.pids("gh-hung").is_empty() {
-                time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-
-        #[tokio::test]
-        async fn a_stalled_lookup_never_holds_up_shutdown() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(1000, "OPEN");
-            let agent = fakes.script("agent", "exec sleep 600");
-            let started = Instant::now();
-
-            // Stopped once a lookup is known to have stalled. A fixed delay
-            // can run out before the fake `gh` has started on a busy machine.
-            let stalled = until_a_lookup_hangs(&fakes);
-            let ending = supervise(&agent, &[], URL, &watch, stalled).await.unwrap();
-
-            assert_eq!(ending, Ending::Interrupted);
-            // Far below the stalled lookup's ten minutes, and far above what
-            // stopping takes even when the machine is busy with other tests.
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "{:?}",
-                started.elapsed()
-            );
-            let hung = fakes.pids("gh-hung");
-            assert_eq!(hung.len(), 1, "{hung:?}");
-            assert!(gone(hung[0]).await, "the stalled gh is still running");
-        }
-
-        #[tokio::test]
-        async fn a_lookup_that_times_out_is_killed_and_retried() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(1, "MERGED");
-            let agent = fakes.script("agent", "exec sleep 600");
-
-            let ending = supervise(&agent, &[], URL, &watch, std::future::pending())
-                .await
-                .unwrap();
-
-            assert_eq!(ending, Ending::PullRequest("was merged"));
-            assert_eq!(fakes.read("gh-calls").lines().count(), 2);
-            let hung = fakes.pids("gh-hung");
-            assert!(gone(hung[0]).await, "the timed out gh is still running");
-        }
-
-        #[tokio::test]
-        async fn stopping_reaches_an_agent_behind_its_launcher() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(0, "OPEN");
-            // The launcher exits on SIGTERM; the agent it started ignores it.
-            let launcher = fakes.script(
-                "launcher",
-                r#"sh -c 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done' agent "$1" &
-wait"#,
-            );
-            let pid_file = fakes.path("agent-pid");
-            let args = [pid_file.display().to_string()];
-            let started = Instant::now();
-
-            let stop = async {
-                until_file(pid_file.clone()).await;
-                after(Duration::from_millis(50)).await;
-            };
-            let ending = supervise(&launcher, &args, URL, &watch, stop)
-                .await
-                .unwrap();
-
-            assert_eq!(ending, Ending::Interrupted);
-            assert!(
-                started.elapsed() >= watch.grace,
-                "the agent was not given its grace period"
-            );
-            let agent = fakes.pids("agent-pid")[0];
-            assert!(
-                !running(agent),
-                "the agent behind the launcher is still running"
-            );
-        }
-
-        #[tokio::test]
-        async fn quitting_the_agent_closes_what_it_left_running() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(0, "OPEN");
-            let pid_file = fakes.path("server-pid");
-            // Like a dev server the agent started in the background, and
-            // one that ignores SIGTERM.
-            let agent = fakes.script(
-                "agent",
-                r#"sh -c 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done' server "$1" &
-while [ ! -s "$1" ]; do sleep 0.05; done
-exit 0"#,
-            );
-            let args = [pid_file.display().to_string()];
-
-            let ending = time::timeout(
-                Duration::from_secs(20),
-                supervise(&agent, &args, URL, &watch, std::future::pending()),
+    #[test]
+    fn unix_process_group_stat_and_path_lookup() {
+        let stat = |st, g, t| {
+            format!(
+                "4242 (node (codex) 1) {st} 4241 {g} 4241 34816 4241 4194560 1170 0 0 0 4 1 0 0 20 0 {t} 0 1180 1205010432 12000"
             )
-            .await
-            .expect("babysitting outlived the agent")
-            .unwrap();
+        };
+        let chk = |s: &str, exp| assert_eq!(platform::running_in_group(s, 4241), exp, "{s}");
+        chk(&stat("S", "4241", 1), true);
+        chk(&stat("R", "4241", 11), true);
+        chk(&stat("T", "4241", 1), true);
+        chk(&stat("Z", "4241", 1), false);
+        chk(&stat("X", "4241", 1), false);
+        chk(&stat("S", "4240", 1), false);
+        chk("garbage", false);
+        chk(&stat("Z", "4241", 2), true);
+        let dirs: Vec<_> = (0..3).map(|_| TempDir::new("kite-babysit-path")).collect();
+        fs::create_dir(dirs[0].join("codex")).unwrap();
+        dirs[1].write("codex", "");
+        sh(&dirs[2], "codex", "");
+        let path = env::join_paths(dirs.iter().map(|d| &d.path)).unwrap();
+        let names = launch_names("codex");
+        let got = find_program(&names, Some(path.clone()));
+        assert_eq!(got, Some(dirs[2].join("codex")));
+        assert!(find_program(&launch_names("claude"), Some(path)).is_none());
+        assert!(find_program(&names, None).is_none());
+    }
 
-            assert!(matches!(
-                ending,
-                Ending::AgentExited { status, closed_leftovers: true } if status.success()
-            ));
-            let server = fakes.pids("server-pid")[0];
-            assert!(gone(server).await, "the agent's server is still running");
+    #[cfg(unix)]
+    fn sh(d: &Path, n: &str, body: &str) -> PathBuf {
+        let p = d.join(n);
+        let script = format!("#!/bin/sh\n{body}\n");
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"]);
+        assert!(c.arg(script).arg(&p).status().unwrap().success());
+        p
+    }
+    #[cfg(unix)]
+    fn fake_gh(d: &Path, hanging: usize, state: &str) -> Watch {
+        let s = format!(
+            "dir=$(dirname \"$0\")\necho call >> \"$dir/gh-calls\"\nif [ \"$(wc -l < \"$dir/gh-calls\")\" -le {hanging} ]; then echo $$ >> \"$dir/gh-hung\"; exec sleep 600; fi\nprintf '{{\"state\":\"{state}\"}}\\n'"
+        );
+        let (ms, sec) = (Duration::from_millis, Duration::from_secs);
+        Watch {
+            gh: sh(d, "gh", &s).into_os_string(),
+            poll: ms(100),
+            timeout: sec(3),
+            grace: ms(500),
+            tty: false,
         }
-
-        /// A stop that arrives with another event always wins. Kite resumed
-        /// in the background by `kill %1` would otherwise follow the agent's
-        /// next suspension and stop itself again, with the signal unheeded.
-        #[tokio::test]
-        async fn a_stop_wins_over_the_agent_exiting_at_the_same_time() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(0, "OPEN");
-            let marker = fakes.path("exiting");
-            let agent = fakes.script("agent", r#"touch "$1""#);
-            let args = [marker.display().to_string()];
-            for _ in 0..20 {
-                let _ = fs::remove_file(&marker);
-                // Ready once the agent is exiting, and woken only by the
-                // agent's own exit, so both are ready when next polled.
-                let stop = std::future::poll_fn(|_| {
-                    if marker.exists() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                });
-                let ending = supervise(&agent, &args, URL, &watch, stop).await.unwrap();
-                assert_eq!(ending, Ending::Interrupted);
+    }
+    #[cfg(unix)]
+    fn pids(d: &Path, n: &str) -> Vec<i32> {
+        let s = fs::read_to_string(d.join(n)).unwrap_or_default();
+        s.lines().map(|l| l.trim().parse().unwrap()).collect()
+    }
+    #[cfg(unix)]
+    fn running(pid: i32) -> bool {
+        let mut c = std::process::Command::new("ps");
+        let s = out(&c
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap());
+        !s.trim().is_empty() && !s.trim().starts_with('Z')
+    }
+    #[cfg(unix)]
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..40 {
+            if !running(pid) {
+                return true;
             }
-        }
-
-        /// Puts a zombie in `group`, as an init that never reaps orphans
-        /// would: a child of this test joins the group, exits, and stays
-        /// unreaped until `reap`.
-        fn zombie_in(group: i32) -> i32 {
-            // SAFETY: the forked child makes only async-signal-safe calls.
-            let pid = unsafe { libc::fork() };
-            if pid == 0 {
-                unsafe {
-                    libc::setpgid(0, group);
-                    libc::_exit(0);
-                }
-            }
-            // SAFETY: waits, without reaping, for the child forked above.
-            unsafe {
-                let mut info = std::mem::zeroed::<libc::siginfo_t>();
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                );
-            }
-            pid
-        }
-
-        fn reap(pid: i32) {
-            // SAFETY: reaps the zombie `zombie_in` left.
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        }
-
-        async fn group_of(fakes: &Fakes) -> i32 {
-            until_file(fakes.path("launcher.pid")).await;
             time::sleep(Duration::from_millis(50)).await;
-            fakes.pids("launcher.pid")[0]
         }
-
-        #[tokio::test]
-        async fn an_unreaped_zombie_does_not_keep_babysitting_open() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(0, "OPEN");
-            let launcher = fakes.script(
-                "launcher",
-                r#"echo $$ > "$1.pid"
-while [ ! -e "$1.go" ]; do sleep 0.05; done"#,
-            );
-            let args = [fakes.path("launcher").display().to_string()];
-            let release = async {
-                let zombie = zombie_in(group_of(&fakes).await);
-                fs::write(fakes.path("launcher.go"), "").unwrap();
-                zombie
-            };
-
-            let supervised = time::timeout(
-                Duration::from_secs(5),
-                supervise(&launcher, &args, URL, &watch, std::future::pending()),
-            );
-            let (ending, zombie) = tokio::join!(supervised, release);
-            reap(zombie);
-
-            let ending = ending.expect("babysitting waited on a zombie").unwrap();
-            assert!(matches!(
-                ending,
-                Ending::AgentExited { status, closed_leftovers: false } if status.success()
-            ));
+        false
+    }
+    #[cfg(unix)]
+    async fn until(p: PathBuf) {
+        while !p.exists() {
+            time::sleep(Duration::from_millis(20)).await;
         }
-
-        #[tokio::test]
-        async fn an_unreaped_zombie_does_not_hold_up_shutdown() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(0, "OPEN");
-            let launcher = fakes.script(
-                "launcher",
-                r#"echo $$ > "$1.pid"
-while :; do sleep 0.05; done"#,
-            );
-            let args = [fakes.path("launcher").display().to_string()];
-            let zombie = std::cell::Cell::new(0);
-            let stop = async {
-                zombie.set(zombie_in(group_of(&fakes).await));
-            };
-
-            let ending = time::timeout(
-                Duration::from_secs(5),
-                supervise(&launcher, &args, URL, &watch, stop),
-            )
-            .await;
-            reap(zombie.get());
-
-            let ending = ending.expect("shutdown waited on a zombie").unwrap();
-            assert_eq!(ending, Ending::Interrupted);
-            assert!(!running(fakes.pids("launcher.pid")[0]));
+    }
+    #[cfg(unix)]
+    fn zombie_in(group: i32) -> i32 {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                libc::setpgid(0, group);
+                libc::_exit(0);
+            }
         }
-
-        #[tokio::test]
-        async fn an_agent_failure_is_reported_with_its_status() {
-            let fakes = Fakes::new();
-            let watch = fakes.gh(0, "OPEN");
-            let agent = fakes.script("agent", "exit 42");
-
-            let ending = supervise(&agent, &[], URL, &watch, std::future::pending())
-                .await
-                .unwrap();
-
-            assert!(matches!(
-                ending,
-                Ending::AgentExited { status, closed_leftovers: false } if status.code() == Some(42)
-            ));
+        unsafe {
+            let mut info = std::mem::zeroed::<libc::siginfo_t>();
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags);
         }
+        pid
+    }
+    #[cfg(unix)]
+    fn reap(pid: i32) {
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+    #[cfg(unix)]
+    async fn group_of(d: &Path) -> i32 {
+        until(d.join("launcher.pid")).await;
+        time::sleep(Duration::from_millis(50)).await;
+        pids(d, "launcher.pid")[0]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_and_timed_out_lookups_are_killed() {
+        let (f, t0) = (TempDir::new("kite-bs"), std::time::Instant::now());
+        let (w, a) = (fake_gh(&f, 1000, "OPEN"), sh(&f, "agent", "exec sleep 600"));
+        let stop = async {
+            while pids(&f, "gh-hung").is_empty() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let e = supervise(&a, &[], URL, &w, stop).await.unwrap();
+        assert_eq!(e, Ending::Interrupted);
+        let hung = pids(&f, "gh-hung");
+        assert!(t0.elapsed() < Duration::from_secs(30) && hung.len() == 1 && gone(hung[0]).await);
+        let f = TempDir::new("kite-bs");
+        let (w, a) = (fake_gh(&f, 1, "MERGED"), sh(&f, "agent", "exec sleep 600"));
+        let e = supervise(&a, &[], URL, &w, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(e, Ending::PullRequest("was merged"));
+        assert!(f.read("gh-calls").lines().count() == 2 && gone(pids(&f, "gh-hung")[0]).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_and_exiting_clean_up_process_groups_and_report_status() {
+        let (f, t0) = (TempDir::new("kite-bs"), std::time::Instant::now());
+        let trap = "sh -c 'trap \"\" TERM; echo $$ > \"$1\"; while :; do sleep 1; done'";
+        let l = sh(&f, "launcher", &format!("{trap} agent \"$1\" &\nwait"));
+        let w = fake_gh(&f, 0, "OPEN");
+        let pf = f.join("agent-pid");
+        let args = [pf.display().to_string()];
+        let stop = async {
+            until(pf.clone()).await;
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        let e = supervise(&l, &args, URL, &w, stop).await.unwrap();
+        assert_eq!(e, Ending::Interrupted);
+        assert!(t0.elapsed() >= w.grace && !running(pids(&f, "agent-pid")[0]));
+        let f = TempDir::new("kite-bs");
+        let body =
+            format!("{trap} server \"$1\" &\nwhile [ ! -s \"$1\" ]; do sleep 0.05; done\nexit 0");
+        let (w, a) = (fake_gh(&f, 0, "OPEN"), sh(&f, "agent", &body));
+        let args = [f.join("server-pid").display().to_string()];
+        let run = supervise(&a, &args, URL, &w, std::future::pending());
+        let e = time::timeout(Duration::from_secs(20), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(e, Ending::AgentExited(s, true) if s.success()));
+        assert!(gone(pids(&f, "server-pid")[0]).await);
+        let f = TempDir::new("kite-bs");
+        let (w, a) = (fake_gh(&f, 0, "OPEN"), sh(&f, "agent", "exit 42"));
+        let e = supervise(&a, &[], URL, &w, std::future::pending())
+            .await
+            .unwrap();
+        assert!(matches!(e, Ending::AgentExited(s, false) if s.code() == Some(42)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_priority_and_unreaped_zombies() {
+        let f = TempDir::new("kite-bs");
+        let (w, m) = (fake_gh(&f, 0, "OPEN"), f.join("exiting"));
+        let a = sh(&f, "agent", "touch \"$1\"");
+        let args = [m.display().to_string()];
+        for _ in 0..20 {
+            let _ = fs::remove_file(&m);
+            let stop = std::future::poll_fn(|_| {
+                if m.exists() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            let e = supervise(&a, &args, URL, &w, stop).await.unwrap();
+            assert_eq!(e, Ending::Interrupted);
+        }
+        let f = TempDir::new("kite-bs");
+        let wait = "echo $$ > \"$1.pid\"\nwhile [ ! -e \"$1.go\" ]; do sleep 0.05; done";
+        let (w, l) = (fake_gh(&f, 0, "OPEN"), sh(&f, "launcher", wait));
+        let args = [f.join("launcher").display().to_string()];
+        let rel = async {
+            let z = zombie_in(group_of(&f).await);
+            f.write("launcher.go", "");
+            z
+        };
+        let sup = supervise(&l, &args, URL, &w, std::future::pending());
+        let (e, z) = tokio::join!(time::timeout(Duration::from_secs(5), sup), rel);
+        reap(z);
+        assert!(matches!(e.unwrap().unwrap(), Ending::AgentExited(s, false) if s.success()));
+        let f = TempDir::new("kite-bs");
+        let spin = "echo $$ > \"$1.pid\"\nwhile :; do sleep 0.05; done";
+        let (w, l) = (fake_gh(&f, 0, "OPEN"), sh(&f, "launcher", spin));
+        let args = [f.join("launcher").display().to_string()];
+        let z = std::cell::Cell::new(0);
+        let run = supervise(&l, &args, URL, &w, async {
+            z.set(zombie_in(group_of(&f).await))
+        });
+        let e = time::timeout(Duration::from_secs(5), run).await;
+        reap(z.get());
+        assert_eq!(e.unwrap().unwrap(), Ending::Interrupted);
+        assert!(!running(pids(&f, "launcher.pid")[0]));
     }
 }

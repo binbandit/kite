@@ -1,465 +1,210 @@
-//! Changed paths and their diff, fitted to the AI prompt budget for commit
-//! planning and PR drafts.
-//!
-//! Paths come from Git's separate, unambiguous path list. Parsing paths from
-//! diff headers would mishandle Git's quoting of unusual filenames.
+//! Changed paths and bounded diff rendering for AI prompts.
 
 use std::ops::Range;
 
-/// About 40k tokens. Even compacted, a large land needs most of this: at 60 KB
-/// the telling lines of its fixes were still cut, and the model named them
-/// refactors.
 pub(crate) const MAX_DIFF_BYTES: usize = 160_000;
-
-// The rendered diff explains its own omissions, so prompts don't have to
-// describe how this module trims.
 const COMPACTED: &str = "(compacted: unchanged context and index lines omitted)\n";
 const TRIMMED: &str = "(trimmed: remaining changed lines omitted)\n";
 
-/// The files a set of saves changed, and the diff describing them.
 #[derive(Clone, Debug)]
-pub(crate) struct ChangedFiles {
-    paths: Vec<String>,
-    diff: String,
-}
+pub(crate) struct ChangedFiles(Vec<String>, String);
 
 impl ChangedFiles {
     pub(crate) fn new(paths: Vec<String>, diff: String) -> Self {
-        Self { paths, diff }
+        Self(paths, diff)
     }
-
-    /// Every changed path, in diff order.
     pub(crate) fn paths(&self) -> &[String] {
-        &self.paths
+        &self.0
     }
-
     pub(crate) fn render_diff(&self, budget: usize) -> String {
-        render_diff(&self.diff, budget)
+        render_diff(&self.1, budget)
     }
-
-    /// Size of the full diff in bytes, before any compaction.
     pub(crate) fn diff_len(&self) -> usize {
-        self.diff.len()
+        self.1.len()
     }
 }
 
-/// Fits a diff into `budget` bytes while keeping evidence of every change.
-///
-/// A diff that fits is returned whole. Otherwise each file is compacted to
-/// what describes the change: unchanged context and `index`/`---`/`+++`
-/// lines go first, hunk headers (which name the enclosing function) stay.
-/// Files that still fit take what they need and larger ones share the rest,
-/// and a file over its share shows the start of every hunk rather than
-/// only its first ones. Cutting whole lines from the top would leave a
-/// large change represented by its import block.
 pub(crate) fn render_diff(diff: &str, budget: usize) -> String {
     if diff.len() <= budget {
-        return diff.to_string();
+        return diff.into();
     }
-
     let mut ranges = section_ranges(diff);
-    // Text without file headers is still cut at line boundaries, as one section.
     if ranges.is_empty() {
         ranges.push(0..diff.len());
     }
-    let sections: Vec<Section> = ranges
+    let sections: Vec<_> = ranges
         .into_iter()
-        .map(|range| Section::parse(&diff[range]))
+        .map(|r| parse_section(&diff[r]))
         .collect();
-
-    let mut rendered = String::with_capacity(budget);
-    let budget = match budget.checked_sub(COMPACTED.len()) {
-        Some(rest) => {
-            rendered.push_str(COMPACTED);
-            rest
-        }
-        None => budget,
+    let mut out = String::with_capacity(budget);
+    let budget = budget.checked_sub(COMPACTED.len()).map_or(budget, |rest| {
+        out.push_str(COMPACTED);
+        rest
+    });
+    let sum = |ls: &[&str]| ls.iter().map(|l| l.len()).sum::<usize>();
+    let sz = |(h, hs): &(Vec<&str>, Vec<(&str, Vec<&str>)>)| {
+        sum(h) + hs.iter().map(|(x, c)| x.len() + sum(c)).sum::<usize>()
     };
-    let sizes: Vec<usize> = sections.iter().map(Section::compact_len).collect();
-    for ((section, &size), cap) in sections.iter().zip(&sizes).zip(fair_shares(&sizes, budget)) {
-        section.render_into(&mut rendered, cap, size);
-    }
-    rendered
-}
-
-/// One file's part of a diff, reduced to the lines that describe its change.
-struct Section<'a> {
-    header: Vec<&'a str>,
-    hunks: Vec<Hunk<'a>>,
-}
-
-struct Hunk<'a> {
-    header: &'a str,
-    changes: Vec<&'a str>,
-}
-
-impl<'a> Section<'a> {
-    fn parse(text: &'a str) -> Self {
-        let mut header = Vec::new();
-        let mut hunks: Vec<Hunk> = Vec::new();
-        for line in text.split_inclusive('\n') {
-            if line.starts_with("@@") {
-                hunks.push(Hunk {
-                    header: line,
-                    changes: Vec::new(),
-                });
-            } else if let Some(hunk) = hunks.last_mut() {
-                // Unchanged context and "\ No newline" markers carry no change.
-                if line.starts_with('+') || line.starts_with('-') {
-                    hunk.changes.push(line);
-                }
-            } else if !(line.starts_with("index ")
-                || line.starts_with("--- ")
-                || line.starts_with("+++ "))
-            {
-                // The `diff --git` line names the file; mode, new/deleted and
-                // binary notes stay because they are the whole change for some files.
-                header.push(line);
-            }
-        }
-        Self { header, hunks }
-    }
-
-    fn compact_len(&self) -> usize {
-        let header: usize = self.header.iter().map(|line| line.len()).sum();
-        let hunks: usize = self
-            .hunks
-            .iter()
-            .map(|hunk| {
-                hunk.header.len() + hunk.changes.iter().map(|line| line.len()).sum::<usize>()
-            })
-            .sum();
-        header + hunks
-    }
-
-    /// Writes the compacted section (`size` bytes) within `cap`, spreading
-    /// the budget across hunks so each one shows its opening changed lines.
-    fn render_into(&self, out: &mut String, cap: usize, size: usize) {
+    let sizes: Vec<usize> = sections.iter().map(sz).collect();
+    for (((hdr, hunks), &size), cap) in sections.iter().zip(&sizes).zip(fair_shares(&sizes, budget))
+    {
         let trimmed = size > cap;
-        let Some(mut remaining) = cap.checked_sub(if trimmed { TRIMMED.len() } else { 0 }) else {
-            return;
+        let Some(mut rem) = cap.checked_sub(usize::from(trimmed) * TRIMMED.len()) else {
+            continue;
         };
-
-        // Headers before any changed line: hunk headers say where every
-        // change is, even when there is no room to show what it is.
-        let kept = self
-            .header
+        let kept = hdr
             .iter()
             .copied()
-            .chain(self.hunks.iter().map(|hunk| hunk.header))
-            .take_while(|line| {
-                let fits = line.len() <= remaining;
-                if fits {
-                    remaining -= line.len();
-                }
-                fits
+            .chain(hunks.iter().map(|(h, _)| *h))
+            .take_while(|l| {
+                let ok = l.len() <= rem;
+                rem -= usize::from(ok) * l.len();
+                ok
             })
             .count();
-        // A trimmed marker under no file name tells the model nothing, and the
-        // separate path list already names every file.
         if kept == 0 {
-            return;
+            continue;
         }
-        let kept_header = kept.min(self.header.len());
-        let hunks = &self.hunks[..kept - kept_header];
-
-        // One more line per hunk each round, until a hunk's next line doesn't fit.
-        let mut shown = vec![0; hunks.len()];
-        let mut open: Vec<usize> = (0..hunks.len()).collect();
+        let kh = kept.min(hdr.len());
+        let hunks = &hunks[..kept - kh];
+        let (mut shown, mut open) = (vec![0; hunks.len()], (0..hunks.len()).collect::<Vec<_>>());
         while !open.is_empty() {
-            open.retain(|&index| match hunks[index].changes.get(shown[index]) {
-                Some(line) if line.len() <= remaining => {
-                    remaining -= line.len();
-                    shown[index] += 1;
+            open.retain(|&i| match hunks[i].1.get(shown[i]) {
+                Some(l) if l.len() <= rem => {
+                    rem -= l.len();
+                    shown[i] += 1;
                     true
                 }
                 _ => false,
             });
         }
-
-        for line in &self.header[..kept_header] {
-            out.push_str(line);
-        }
-        for (hunk, count) in hunks.iter().zip(shown) {
-            out.push_str(hunk.header);
-            for line in &hunk.changes[..count] {
-                out.push_str(line);
-            }
+        out.extend(hdr[..kh].iter().copied());
+        for ((h, ch), n) in hunks.iter().zip(shown) {
+            out.push_str(h);
+            out.extend(ch[..n].iter().copied());
         }
         if trimmed {
             out.push_str(TRIMMED);
         }
     }
+    out
 }
 
-/// Splits `budget` so no section gets more than it needs: small sections
-/// are satisfied first and the remainder is shared evenly by larger ones.
+fn parse_section(text: &str) -> (Vec<&str>, Vec<(&str, Vec<&str>)>) {
+    let (mut hdr, mut hunks) = (Vec::new(), Vec::<(&str, Vec<&str>)>::new());
+    for l in text.split_inclusive('\n') {
+        if l.starts_with("@@") {
+            hunks.push((l, Vec::new()));
+        } else if let Some((_, ch)) = hunks.last_mut() {
+            if l.starts_with(['+', '-']) {
+                ch.push(l);
+            }
+        } else if !["index ", "--- ", "+++ "].iter().any(|p| l.starts_with(p)) {
+            hdr.push(l);
+        }
+    }
+    (hdr, hunks)
+}
+
 pub(crate) fn fair_shares(sizes: &[usize], budget: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_by_key(|&index| sizes[index]);
-    let mut shares = vec![0; sizes.len()];
-    let mut remaining = budget;
-    for (position, index) in order.into_iter().enumerate() {
-        let share = sizes[index].min(remaining / (sizes.len() - position));
-        shares[index] = share;
-        remaining -= share;
+    let mut order: Vec<_> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| sizes[i]);
+    let (mut shares, mut rem) = (vec![0; sizes.len()], budget);
+    for (pos, i) in order.into_iter().enumerate() {
+        let s = sizes[i].min(rem / (sizes.len() - pos));
+        shares[i] = s;
+        rem -= s;
     }
     shares
 }
 
-/// Byte range of each `diff --git` section. Content lines always carry a
-/// ' ', '+', '-', or '\' prefix, so a line starting at column zero with
-/// `diff --git ` is a section header and never file content.
 fn section_ranges(diff: &str) -> Vec<Range<usize>> {
-    let mut sections: Vec<Range<usize>> = Vec::new();
-    let mut offset = 0;
-
-    for line in diff.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            if let Some(previous) = sections.last_mut() {
-                previous.end = offset;
+    let (mut out, mut off) = (Vec::<Range<usize>>::new(), 0);
+    for l in diff.split_inclusive('\n') {
+        if l.starts_with("diff --git ") {
+            if let Some(prev) = out.last_mut() {
+                prev.end = off;
             }
-            sections.push(offset..diff.len());
+            out.push(off..diff.len());
         }
-        offset += line.len();
+        off += l.len();
     }
-
-    sections
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{has, sv};
 
-    const SAMPLE: &str = "\
-diff --git a/src/a.rs b/src/a.rs
-index 1111111..2222222 100644
---- a/src/a.rs
-+++ b/src/a.rs
-@@ -1,3 +1,4 @@
- one
-+two
- three
-@@ -10,3 +11,3 @@ fn ten()
- ten
--eleven
-+ELEVEN
-diff --git a/docs/b.md b/docs/b.md
-index 3333333..4444444 100644
---- a/docs/b.md
-+++ b/docs/b.md
-@@ -1,1 +1,2 @@
- title
-+more
-";
+    const SAMPLE: &str = "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,4 @@\n one\n+two\n three\n@@ -10,3 +11,3 @@ fn ten()\n ten\n-eleven\n+ELEVEN\ndiff --git a/docs/b.md b/docs/b.md\nindex 3333333..4444444 100644\n--- a/docs/b.md\n+++ b/docs/b.md\n@@ -1,1 +1,2 @@\n title\n+more\n";
 
-    fn sample() -> ChangedFiles {
-        ChangedFiles::new(
-            vec!["src/a.rs".to_string(), "docs/b.md".to_string()],
-            SAMPLE.to_string(),
-        )
+    fn cf(ps: &[&str], d: &str) -> ChangedFiles {
+        ChangedFiles::new(sv(ps), d.into())
     }
 
     #[test]
-    fn changed_files_expose_their_paths_and_diff() {
-        let files = sample();
-
-        assert_eq!(files.paths(), ["src/a.rs", "docs/b.md"]);
-        assert_eq!(files.render_diff(usize::MAX), SAMPLE);
+    fn sections_and_verbatim_rendering() {
+        let f = cf(&["src/a.rs", "docs/b.md"], SAMPLE);
+        assert!(f.paths() == ["src/a.rs", "docs/b.md"] && f.render_diff(usize::MAX) == SAMPLE);
+        let s = section_ranges(SAMPLE);
+        let joined: String = s.iter().map(|r| &SAMPLE[r.clone()]).collect();
+        assert!(s.len() == 2 && joined == SAMPLE);
+        assert_eq!(SAMPLE[s[0].clone()].matches("@@ -").count(), 2);
+        let fake = "diff --git a/notes.txt b/notes.txt\nindex 1111111..2222222 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,3 @@\n keep\n+diff --git a/fake b/fake\n+ diff --git a/also-fake b/also-fake\n";
+        let fs = section_ranges(fake);
+        assert!(fs.len() == 1 && &fake[fs[0].clone()] == fake);
+        let crlf = "diff --git a/win.txt b/win.txt\r\nindex 1111111..2222222 100644\r\n--- a/win.txt\r\n+++ b/win.txt\r\n@@ -1,2 +1,2 @@\r\n-one\r\n+ONE\r\n two\r\n";
+        let wf = cf(&["win.txt"], crlf);
+        assert!(section_ranges(crlf).len() == 1 && wf.render_diff(usize::MAX) == crlf);
+        assert!(wf.render_diff(8).len() <= 8);
+        let mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(section_ranges(mode).len(), 1);
+        assert_eq!(cf(&["run.sh"], mode).render_diff(usize::MAX), mode);
+        let qb = "diff --git \"a/new\\nline.txt\" \"b/new\\nline.txt\"\nindex 1111111..2222222 100644\n--- \"a/new\\nline.txt\"\n+++ \"b/new\\nline.txt\"\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/logo.png b/logo.png\nindex 3333333..4444444 100644\nBinary files a/logo.png and b/logo.png differ\n";
+        let ps = ["new\nline.txt", "logo.png"];
+        assert!(cf(&ps, qb).paths() == ps && section_ranges(qb).len() == 2);
+        let empty = cf(&[], "");
+        assert!(empty.paths().is_empty() && empty.render_diff(usize::MAX).is_empty());
     }
 
     #[test]
-    fn sections_cover_the_diff_exactly_once() {
-        let sections = section_ranges(SAMPLE);
-
-        assert_eq!(sections.len(), 2);
-        let stitched: String = sections
-            .iter()
-            .map(|section| &SAMPLE[section.clone()])
-            .collect();
-        assert_eq!(stitched, SAMPLE);
-        // Both of src/a.rs's hunks belong to its one section.
-        assert_eq!(SAMPLE[sections[0].clone()].matches("@@ -").count(), 2);
-    }
-
-    /// The parser's one real assumption: content lines always carry a ' ',
-    /// '+', '-', or '\\' prefix, so only a header sits at column zero.
-    #[test]
-    fn a_content_line_that_looks_like_a_header_does_not_split_a_section() {
-        let diff = "\
-diff --git a/notes.txt b/notes.txt
-index 1111111..2222222 100644
---- a/notes.txt
-+++ b/notes.txt
-@@ -1 +1,3 @@
- keep
-+diff --git a/fake b/fake
-+ diff --git a/also-fake b/also-fake
-";
-        let sections = section_ranges(diff);
-
-        assert_eq!(sections.len(), 1);
-        assert_eq!(&diff[sections[0].clone()], diff);
-    }
-
-    #[test]
-    fn crlf_sections_keep_their_bytes() {
-        let diff = "diff --git a/win.txt b/win.txt\r\nindex 1111111..2222222 100644\r\n--- a/win.txt\r\n+++ b/win.txt\r\n@@ -1,2 +1,2 @@\r\n-one\r\n+ONE\r\n two\r\n";
-        let files = ChangedFiles::new(vec!["win.txt".to_string()], diff.to_string());
-
-        assert_eq!(section_ranges(diff).len(), 1);
-        assert_eq!(files.render_diff(usize::MAX), diff);
-        assert!(files.render_diff(8).len() <= 8);
-    }
-
-    /// A mode change produces a section with no hunks at all.
-    #[test]
-    fn a_section_without_hunks_still_renders_whole() {
-        let diff = "\
-diff --git a/run.sh b/run.sh
-old mode 100644
-new mode 100755
-";
-        let files = ChangedFiles::new(vec!["run.sh".to_string()], diff.to_string());
-
-        assert_eq!(section_ranges(diff).len(), 1);
-        assert_eq!(files.render_diff(usize::MAX), diff);
-    }
-
-    #[test]
-    fn render_diff_respects_even_tiny_budgets() {
-        let body: String = (0..40)
-            .map(|line| format!("+padding line {line} with a good deal of text\n"))
-            .collect();
-        let diff = format!(
-            "diff --git a/one.txt b/one.txt\n@@ -0,0 +1,40 @@\n{body}\
-             diff --git a/two.txt b/two.txt\n@@ -0,0 +1,40 @@\n{body}"
+    fn budgets_compaction_and_fair_shares() {
+        let mk = |l| format!("+padding line {l} with a good deal of text\n");
+        let body: String = (0..40).map(mk).collect();
+        let two = format!(
+            "diff --git a/one.txt b/one.txt\n@@ -0,0 +1,40 @@\n{body}diff --git a/two.txt b/two.txt\n@@ -0,0 +1,40 @@\n{body}"
         );
-        let files = ChangedFiles::new(
-            vec!["one.txt".to_string(), "two.txt".to_string()],
-            diff.clone(),
-        );
-
-        for budget in [0, 1, 8, 10, 100, 400, 1_000] {
-            assert!(files.render_diff(budget).len() <= budget);
+        let f = cf(&["one.txt", "two.txt"], &two);
+        for b in [0, 1, 8, 10, 100, 400, 1_000] {
+            assert!(f.render_diff(b).len() <= b);
         }
-    }
-
-    #[test]
-    fn quoted_and_binary_headers_need_no_path_parsing() {
-        // git C-quotes these paths in the header; the path list carries the
-        // real names, so the diff text is only ever shown, never parsed.
-        let diff = "\
-diff --git \"a/new\\nline.txt\" \"b/new\\nline.txt\"
-index 1111111..2222222 100644
---- \"a/new\\nline.txt\"
-+++ \"b/new\\nline.txt\"
-@@ -1 +1 @@
--old
-+new
-diff --git a/logo.png b/logo.png
-index 3333333..4444444 100644
-Binary files a/logo.png and b/logo.png differ
-";
-        let files = ChangedFiles::new(
-            vec!["new\nline.txt".to_string(), "logo.png".to_string()],
-            diff.to_string(),
-        );
-
-        assert_eq!(files.paths(), ["new\nline.txt", "logo.png"]);
-        assert_eq!(section_ranges(diff).len(), 2);
-    }
-
-    /// A large change used to be represented by its first lines, which in
-    /// most source files are imports. Every hunk must show up instead.
-    #[test]
-    fn an_over_budget_file_shows_the_start_of_every_hunk() {
-        let new_tests: String = (0..80)
-            .map(|line| format!("+    assert_eq!(check({line}), Ok(()));\n"))
+        let tests: String = (0..80)
+            .map(|l| format!("+    assert_eq!(check({l}), Ok(()));\n"))
             .collect();
-        let diff = format!(
-            "diff --git a/src/done.rs b/src/done.rs\n\
-             index 1111111..2222222 100644\n\
-             --- a/src/done.rs\n\
-             +++ b/src/done.rs\n\
-             @@ -1,4 +1,4 @@\n use std::fs;\n-use crate::model::Record;\n+use crate::model::{{Record, Target}};\n use crate::ui;\n\
-             @@ -40,5 +40,5 @@ pub fn run() {{\n     let found = state\n-        .find(|w| w.branch == target.branch)\n+        .workspace_for_target(&target)\n     .map(path);\n\
-             @@ -90,2 +90,82 @@ mod tests {{\n+fn done_never_returns_another_pull_request() {{\n{new_tests}"
+        let d = format!(
+            "diff --git a/src/done.rs b/src/done.rs\nindex 1111111..2222222 100644\n--- a/src/done.rs\n+++ b/src/done.rs\n@@ -1,4 +1,4 @@\n use std::fs;\n-use crate::model::Record;\n+use crate::model::{{Record, Target}};\n use crate::ui;\n@@ -40,5 +40,5 @@ pub fn run() {{\n     let found = state\n-        .find(|w| w.branch == target.branch)\n+        .workspace_for_target(&target)\n     .map(path);\n@@ -90,2 +90,82 @@ mod tests {{\n+fn done_never_returns_another_pull_request() {{\n{tests}"
         );
-        let files = ChangedFiles::new(vec!["src/done.rs".to_string()], diff);
-
-        let rendered = files.render_diff(700);
-        assert!(rendered.len() <= 700, "{}", rendered.len());
-        assert!(rendered.contains("@@ -40,5 +40,5 @@ pub fn run() {"));
-        assert!(rendered.contains("+        .workspace_for_target(&target)"));
-        assert!(rendered.contains("+fn done_never_returns_another_pull_request() {"));
-        assert!(rendered.starts_with(COMPACTED));
-        assert!(rendered.ends_with(TRIMMED));
-        // Context and index lines are the first to go.
-        assert!(!rendered.contains("index 1111111"));
-        assert!(!rendered.contains(" use std::fs;"));
-    }
-
-    #[test]
-    fn small_files_leave_their_unused_budget_to_large_ones() {
-        let body: String = (0..100).map(|line| format!("+line {line}\n")).collect();
-        let diff = format!(
-            "diff --git a/big.txt b/big.txt\n@@ -0,0 +1,100 @@\n{body}\
-             diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-a\n+b\n\
-             diff --git a/c.txt b/c.txt\n@@ -1 +1 @@\n-c\n+d\n"
+        let r = cf(&["src/done.rs"], &d).render_diff(700);
+        assert!(r.len() <= 700 && r.starts_with(COMPACTED) && r.ends_with(TRIMMED));
+        has(&r, "@@ -40,5 +40,5 @@ pub fn run() {");
+        has(&r, "+        .workspace_for_target(&target)");
+        has(&r, "+fn done_never_returns_another_pull_request() {");
+        assert!(!r.contains("index 1111111") && !r.contains(" use std::fs;"));
+        let big: String = (0..100).map(|l| format!("+line {l}\n")).collect();
+        let mix = format!(
+            "diff --git a/big.txt b/big.txt\n@@ -0,0 +1,100 @@\n{big}diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/c.txt b/c.txt\n@@ -1 +1 @@\n-c\n+d\n"
         );
-        let files = ChangedFiles::new(
-            vec![
-                "big.txt".to_string(),
-                "a.txt".to_string(),
-                "c.txt".to_string(),
-            ],
-            diff,
-        );
-
-        let rendered = files.render_diff(600);
-        assert!(rendered.len() <= 600);
-        assert!(rendered.contains("-a\n+b\n") && rendered.contains("-c\n+d\n"));
-        // An even three-way split would give big.txt 200 bytes; it gets the rest.
-        let big = &rendered[..rendered.find("diff --git a/a.txt").unwrap()];
-        assert!(big.len() > 450, "{}", big.len());
-    }
-
-    /// Thousands of files leave each one a sliver of the budget. A sliver too
-    /// small for its file name must not become a marker that names nothing.
-    #[test]
-    fn a_file_with_no_room_for_its_name_leaves_no_bare_marker() {
-        let diff: String = (0..40)
-            .map(|index| {
-                let path = format!("a/deeply/nested/directory/for/file-{index:02}.txt");
-                format!(
-                    "diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n+{}\n",
-                    "x".repeat(200)
-                )
-            })
-            .collect();
-        let files = ChangedFiles::new(Vec::new(), diff);
-
-        let rendered = files.render_diff(COMPACTED.len() + 40 * (TRIMMED.len() + 20));
-
-        assert!(!rendered.contains(TRIMMED), "{rendered}");
-        // With room for the names, trimmed files still say so.
-        assert!(files.render_diff(10_000).contains(TRIMMED));
-    }
-
-    #[test]
-    fn fair_shares_never_exceed_need_or_budget() {
-        assert_eq!(fair_shares(&[10, 500, 20], 300), vec![10, 270, 20]);
-        assert_eq!(fair_shares(&[500, 500], 300), vec![150, 150]);
-        assert_eq!(fair_shares(&[5, 5], 300), vec![5, 5]);
-        assert_eq!(fair_shares(&[], 300), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn an_empty_diff_renders_nothing() {
-        let files = ChangedFiles::new(Vec::new(), String::new());
-
-        assert!(files.paths().is_empty());
-        assert_eq!(files.render_diff(usize::MAX), "");
+        let rm = cf(&["big.txt", "a.txt", "c.txt"], &mix).render_diff(600);
+        assert!(rm.len() <= 600 && rm.contains("-a\n+b\n") && rm.contains("-c\n+d\n"));
+        assert!(rm.find("diff --git a/a.txt").unwrap() > 450);
+        let deep: String = (0..40).map(|i| format!("diff --git a/a/deeply/nested/directory/for/file-{i:02}.txt b/a/deeply/nested/directory/for/file-{i:02}.txt\n@@ -0,0 +1 @@\n+{}\n", "x".repeat(200))).collect();
+        let df = cf(&[], &deep);
+        let tight = COMPACTED.len() + 40 * (TRIMMED.len() + 20);
+        assert!(!df.render_diff(tight).contains(TRIMMED));
+        assert!(df.render_diff(10_000).contains(TRIMMED));
+        assert_eq!(fair_shares(&[10, 500, 20], 300), [10, 270, 20]);
+        assert_eq!(fair_shares(&[500, 500], 300), [150, 150]);
+        assert!(fair_shares(&[5, 5], 300) == [5, 5] && fair_shares(&[], 300).is_empty());
     }
 }

@@ -1,158 +1,88 @@
-//! Sends AI requests and returns reply text. Commands parse and validate it.
+//! OpenAI Responses API client with schema fallback, retries, and response extraction.
 
-use anyhow::{Context, Result};
-use std::env;
-use std::sync::OnceLock;
-use std::time::Duration;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{env, sync::OnceLock, time::Duration};
 
-const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
-// Compared on a 55-file land (docs/ai-output-evaluation.md): gpt-5.4 at low
-// effort wrote the most accurate plans for about $0.14 and 20 seconds. With no
-// reasoning, gpt-5.4-mini failed file coverage in both runs.
-const DEFAULT_OPENAI_MODEL: &str = "gpt-5.4";
-const DEFAULT_REASONING_EFFORT: &str = "low";
-const DEFAULT_OPENAI_TIMEOUT_SECS: u64 = 120;
-/// Requests in flight at once when a land is planned in several parts. Low
-/// enough to stay inside ordinary rate limits; throttled requests back off.
-const DEFAULT_OPENAI_CONCURRENCY: usize = 4;
-/// The longest Kite waits between attempts, whatever the provider asks.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
-
-/// Enough of an error payload to identify the problem, without pasting an
-/// HTML error page into the terminal.
 const MAX_ERROR_BODY_CHARS: usize = 400;
 
-/// One structured request: a system prompt, a user prompt, and the JSON schema
-/// the reply must satisfy (enforced natively by the Responses API).
 pub(crate) struct Request {
     pub(crate) system: String,
     pub(crate) user: String,
     pub(crate) schema_name: String,
-    pub(crate) schema: serde_json::Value,
+    pub(crate) schema: Value,
 }
 
-/// Provider failure with enough detail to choose whether to retry.
 #[derive(Debug)]
-struct AiError {
-    message: String,
-    retryable: bool,
-    /// An optional request field the provider refused; retry without it.
-    rejected: Option<OptionalField>,
-    /// How long the provider asked callers to wait before retrying.
-    retry_after: Option<Duration>,
-}
+struct AiError(String, bool, Option<OptionalField>, Option<Duration>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OptionalField {
-    /// Native schema enforcement, which some gateways reject.
     Format,
-    /// Reasoning effort, which older models and some gateways reject.
     Reasoning,
 }
 
 impl AiError {
-    fn new(message: impl Into<String>, retryable: bool) -> Self {
-        Self {
-            message: message.into(),
-            retryable,
-            rejected: None,
-            retry_after: None,
-        }
+    fn new(msg: impl Into<String>, retryable: bool) -> Self {
+        Self(msg.into(), retryable, None, None)
     }
 }
-
 impl std::fmt::Display for AiError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
-
 impl std::error::Error for AiError {}
 
-/// Transport failures follow provider retry rules; invalid model output can retry.
 pub(crate) fn is_retryable(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<AiError>()
-        .is_none_or(|failure| failure.retryable)
+    error.downcast_ref::<AiError>().is_none_or(|e| e.1)
 }
-
-/// How long to wait before retrying after `error` on the given zero-based
-/// attempt. Throttling and outages get time to clear, as long as the provider
-/// asks within reason; a malformed or invalid reply is retried at once, since
-/// waiting will not change it.
 pub(crate) fn retry_delay(error: &anyhow::Error, attempt: usize) -> Duration {
     match error.downcast_ref::<AiError>() {
-        Some(failure) if failure.retryable => failure
-            .retry_after
-            .unwrap_or(Duration::from_secs(1 << attempt.min(4)))
-            .min(MAX_RETRY_DELAY),
+        Some(e) if e.1 => {
+            e.3.unwrap_or(Duration::from_secs(1 << attempt.min(4)))
+                .min(MAX_RETRY_DELAY)
+        }
         _ => Duration::ZERO,
     }
 }
-
-/// OpenAI sends `retry-after-ms`; the standard header is in seconds.
 fn requested_retry_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let header = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<f64>().ok();
-    let delay = header("retry-after-ms")
-        .map(|millis| millis / 1000.0)
-        .or_else(|| header("retry-after"))?;
-    Duration::try_from_secs_f64(delay).ok()
+    let get = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<f64>().ok();
+    let secs = get("retry-after-ms")
+        .map(|ms| ms / 1000.0)
+        .or_else(|| get("retry-after"))?;
+    Duration::try_from_secs_f64(secs).ok()
 }
-
-/// How many requests to run at once, from `KITE_OPENAI_CONCURRENCY`.
 pub(crate) fn concurrency() -> Result<usize> {
-    let Some(raw) = first_non_empty_env(&["KITE_OPENAI_CONCURRENCY"]) else {
-        return Ok(DEFAULT_OPENAI_CONCURRENCY);
-    };
-    parse_positive(&raw)
-        .and_then(|value| usize::try_from(value).map_err(Into::into))
-        .context("Invalid request count in KITE_OPENAI_CONCURRENCY")
+    let n = env_positive("KITE_OPENAI_CONCURRENCY", 4, "request count")?;
+    usize::try_from(n).context("Invalid request count in KITE_OPENAI_CONCURRENCY")
 }
-
-/// One client for the process; timeouts vary per request, connections pool.
 fn http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .context("Could not initialize the HTTP client")?;
-    Ok(CLIENT.get_or_init(|| client))
+    let b = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let c = b.build().context("Could not initialize the HTTP client")?;
+    Ok(CLIENT.get_or_init(|| c))
 }
-
 pub(crate) async fn complete(request: &Request) -> Result<String> {
-    // A missing key or a bad setting stays wrong however often it is retried.
-    let setup = OpenAiConfig::from_env().and_then(|config| Ok((config, http_client()?)));
-    let (config, client) = setup.map_err(|error| AiError::new(format!("{error:#}"), false))?;
-
-    // Start with everything that helps and drop only what the provider refuses.
-    // Each field is dropped at most once, so this ends after three requests.
+    let (cfg, client) = config_from_env()
+        .and_then(|c| Ok((c, http_client()?)))
+        .map_err(|e| AiError::new(format!("{e:#}"), false))?;
     let mut native_schema = true;
-    let mut effort = Some(reasoning_effort());
+    let eff = first_env(&["KITE_OPENAI_REASONING_EFFORT"]).unwrap_or_else(|| "low".into());
+    let mut effort = Some(eff);
     loop {
-        let body = request_body(&config.model, request, native_schema, effort.as_deref());
-        match send_responses(client, &config, body).await {
-            Err(failure) if failure.rejected == Some(OptionalField::Format) && native_schema => {
-                // Describe the schema in the prompt instead.
-                native_schema = false;
-            }
-            Err(failure)
-                if failure.rejected == Some(OptionalField::Reasoning) && effort.is_some() =>
-            {
-                effort = None;
-            }
+        let body = request_body(&cfg.model, request, native_schema, effort.as_deref());
+        match send_responses(client, &cfg, body).await {
+            Err(e) if e.2 == Some(OptionalField::Format) && native_schema => native_schema = false,
+            Err(e) if e.2 == Some(OptionalField::Reasoning) && effort.is_some() => effort = None,
             other => return other.map_err(Into::into),
         }
     }
 }
-
-/// Asks up to `attempts` times until a reply parses and validates, feeding
-/// each rejection back with `correction`. When no reply validates, the last
-/// parsed one is returned for the caller to repair or refuse. Provider
-/// failures that cannot succeed on a retry end the attempts early; throttling
-/// and outages wait before the next one.
 pub(crate) async fn complete_validated<T>(
     mut request: Request,
     attempts: usize,
@@ -161,15 +91,12 @@ pub(crate) async fn complete_validated<T>(
     correction: &str,
 ) -> Result<T> {
     let input = request.user.clone();
-    let mut last_parsed = None;
-    let mut last_error = anyhow::anyhow!("synthesis was not attempted");
-
+    let (mut last_parsed, mut last_error) = (None, anyhow::anyhow!("synthesis was not attempted"));
     for attempt in 0..attempts {
         let reply = match complete(&request).await.and_then(|raw| parse(&raw)) {
             Ok(reply) => reply,
             Err(error) => {
-                let retryable = is_retryable(&error);
-                let delay = retry_delay(&error, attempt);
+                let (retryable, delay) = (is_retryable(&error), retry_delay(&error, attempt));
                 last_error = error;
                 if !retryable {
                     break;
@@ -180,7 +107,6 @@ pub(crate) async fn complete_validated<T>(
                 continue;
             }
         };
-
         match validate(&reply) {
             Ok(()) => return Ok(reply),
             Err(error) => {
@@ -192,284 +118,171 @@ pub(crate) async fn complete_validated<T>(
             }
         }
     }
-
-    match last_parsed {
-        Some(reply) => Ok(reply),
-        None => Err(last_error),
-    }
+    last_parsed.ok_or(last_error)
 }
-
-fn request_body(
-    model: &str,
-    request: &Request,
-    native_schema: bool,
-    effort: Option<&str>,
-) -> serde_json::Value {
+fn request_body(model: &str, req: &Request, native_schema: bool, effort: Option<&str>) -> Value {
     let mut body = if native_schema {
-        strict_schema_body(model, request)
+        json!({
+            "model": model, "instructions": req.system, "input": req.user,
+            "text": { "format": { "type": "json_schema", "name": req.schema_name, "strict": true, "schema": req.schema } }
+        })
     } else {
-        prompt_schema_body(model, request)
+        prompt_schema_body(model, req)
     };
     if let Some(effort) = effort {
-        body["reasoning"] = serde_json::json!({ "effort": effort });
+        body["reasoning"] = json!({ "effort": effort });
     }
     body
 }
-
-/// Without it, reasoning models default to no reasoning at all, which on a
-/// large land skips files and copies history into messages.
-fn reasoning_effort() -> String {
-    first_non_empty_env(&["KITE_OPENAI_REASONING_EFFORT"])
-        .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_string())
-}
-
-/// The strict, server-enforced schema request - correct wherever it is honored.
-fn strict_schema_body(model: &str, request: &Request) -> serde_json::Value {
-    serde_json::json!({
-        "model": model,
-        "instructions": request.system,
-        "input": request.user,
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": request.schema_name,
-                "strict": true,
-                "schema": request.schema
-            }
-        }
-    })
-}
-
-/// Providers that reject `format` need it omitted entirely, including JSON mode.
-fn prompt_schema_body(model: &str, request: &Request) -> serde_json::Value {
-    let instructions = format!(
+fn prompt_schema_body(model: &str, req: &Request) -> Value {
+    let inst = format!(
         "{}\n\nRespond with a single JSON object and nothing else. It must satisfy this JSON Schema:\n{}",
-        request.system, request.schema
+        req.system, req.schema
     );
-    serde_json::json!({
-        "model": model,
-        "instructions": instructions,
-        "input": request.user
-    })
+    json!({ "model": model, "instructions": inst, "input": req.user })
 }
-
+struct OpenAiConfig {
+    url: String,
+    model: String,
+    api_key: String,
+    timeout: Duration,
+}
 async fn send_responses(
     client: &reqwest::Client,
-    config: &OpenAiConfig,
-    body: serde_json::Value,
+    cfg: &OpenAiConfig,
+    body: Value,
 ) -> std::result::Result<String, AiError> {
-    let responses_url = &config.responses_url;
-    let endpoint = endpoint_name(responses_url);
-    let mut http_request = client
-        .post(responses_url)
-        .timeout(config.timeout)
-        .bearer_auth(&config.api_key)
+    let ep = endpoint_name(&cfg.url);
+    let mut req = client
+        .post(&cfg.url)
+        .timeout(cfg.timeout)
+        .bearer_auth(&cfg.api_key)
         .json(&body);
-    if url_uses_portkey(responses_url)
-        && let Some(portkey_api_key) = first_non_empty_env(&["PORTKEY_API_KEY"])
+    if url_uses_portkey(&cfg.url)
+        && let Some(key) = first_env(&["PORTKEY_API_KEY"])
     {
-        http_request = http_request.header("x-portkey-api-key", portkey_api_key);
+        req = req.header("x-portkey-api-key", key);
     }
-
-    // Timeouts, connection resets and DNS blips are all worth another go.
-    let response = http_request.send().await.map_err(|error| {
-        AiError::new(
-            format!("Could not reach {endpoint}: {}", transport_cause(error)),
-            true,
-        )
-    })?;
-
-    let status = response.status();
+    let io_err = |what: &'static str| {
+        let ep = ep.clone();
+        move |e: reqwest::Error| {
+            let msg = format!("{what} {ep}: {:#}", anyhow::Error::new(e.without_url()));
+            AiError::new(msg, true)
+        }
+    };
+    let resp = req.send().await.map_err(io_err("Could not reach"))?;
+    let status = resp.status();
     if !status.is_success() {
-        let retry_after = requested_retry_delay(response.headers());
-        // Preserve the provider's explanation, not just its HTTP status.
-        let body = response.text().await.unwrap_or_default();
-        return Err(AiError {
-            rejected: rejected_field(status, &body),
+        let retry_after = requested_retry_delay(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AiError(
+            describe_api_failure(status, &body),
+            is_retryable_status(status),
+            rejected_field(status, &body),
             retry_after,
-            ..AiError::new(
-                describe_api_failure(status, &body),
-                is_retryable_status(status),
-            )
-        });
+        ));
     }
-
-    let body = response.text().await.map_err(|error| {
-        AiError::new(
-            format!(
-                "Could not read the reply from {endpoint}: {}",
-                transport_cause(error)
-            ),
-            true,
-        )
+    let body = resp
+        .text()
+        .await
+        .map_err(io_err("Could not read the reply from"))?;
+    let json: Value = serde_json::from_str(&body).map_err(|e| {
+        let s = elide(&body, MAX_ERROR_BODY_CHARS);
+        AiError::new(format!("{ep} returned a non-JSON reply ({e}): {s}"), true)
     })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
-        AiError::new(
-            format!(
-                "{endpoint} returned a non-JSON reply ({error}): {}",
-                elide(&body, MAX_ERROR_BODY_CHARS)
-            ),
-            true,
-        )
-    })?;
-
     extract_openai_output_text(&json)
 }
-
-/// The endpoint as messages name it. A URL can carry a gateway's username and
-/// password, and messages end up in CI logs and agent transcripts. One that
-/// cannot be parsed is not echoed, since its credentials cannot be told apart.
 fn endpoint_name(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
-        return "the configured AI endpoint".to_string();
+        return "the configured AI endpoint".into();
     };
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
     parsed.to_string()
 }
-
-/// The whole cause chain: reqwest's own message names only the URL, not the
-/// timeout, DNS failure, or refused connection beneath it.
-fn transport_cause(error: reqwest::Error) -> String {
-    format!("{:#}", anyhow::Error::new(error.without_url()))
-}
-
-/// Which optional field a 400 refuses, if any. Unrelated 400s stay fatal.
 fn rejected_field(status: reqwest::StatusCode, body: &str) -> Option<OptionalField> {
     if status != reqwest::StatusCode::BAD_REQUEST {
         return None;
     }
     if mentions_format_rejection(body) {
-        Some(OptionalField::Format)
-    } else if mentions_reasoning_rejection(body) {
-        Some(OptionalField::Reasoning)
-    } else {
-        None
+        return Some(OptionalField::Format);
     }
-}
-
-/// OpenAI names the parameter (`reasoning.effort`) for models without
-/// reasoning and for effort values a model doesn't offer; gateways say the
-/// field is not permitted.
-fn mentions_reasoning_rejection(body: &str) -> bool {
-    let param = serde_json::from_str::<serde_json::Value>(body)
+    let param = serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|json| {
-            json.pointer("/error/param")?
-                .as_str()
-                .map(ToOwned::to_owned)
-        });
-    if param.is_some_and(|param| param.starts_with("reasoning")) {
-        return true;
-    }
-    let body = body.to_ascii_lowercase();
-    body.contains("reasoning") && body.contains("extra inputs are not permitted")
+        .and_then(|j| j.pointer("/error/param")?.as_str().map(str::to_string));
+    let lo = body.to_ascii_lowercase();
+    let is_r = param.is_some_and(|p| p.starts_with("reasoning"))
+        || (lo.contains("reasoning") && lo.contains("extra inputs are not permitted"));
+    is_r.then_some(OptionalField::Reasoning)
 }
-
-/// A gateway rejecting the `format` field looks like a 400 complaining that the
-/// output format / extra inputs are not permitted.
 fn mentions_format_rejection(body: &str) -> bool {
-    let body = body.to_ascii_lowercase();
-    // A whole word: Pydantic gateways end every message with "For further
-    // information visit ...", which must not read as a rejected `format`.
-    let names_format = body
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|word| word == "format");
-    body.contains("output_config.format")
-        || (names_format && body.contains("extra inputs are not permitted"))
+    let lo = body.to_ascii_lowercase();
+    let is_tok = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    lo.contains("output_config.format")
+        || (lo.contains("extra inputs are not permitted")
+            && lo.split(is_tok).any(|w| w == "format"))
 }
-
-/// 4xx means the request itself is wrong and will stay wrong; the throttling
-/// and server-side codes are the ones worth repeating.
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || matches!(status.as_u16(), 408 | 409 | 425 | 429)
 }
-
-/// Pulls the human-readable reason out of an error payload, and adds the fix
-/// for the mistakes that are otherwise a guessing game.
 fn describe_api_failure(status: reqwest::StatusCode, body: &str) -> String {
-    let detail = serde_json::from_str::<serde_json::Value>(body)
+    let detail = serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|json| {
+        .and_then(|j| {
             ["/error/message", "/message", "/detail"]
                 .iter()
-                .find_map(|pointer| {
-                    json.pointer(pointer)
-                        .and_then(|value| value.as_str())
-                        .map(ToOwned::to_owned)
-                })
+                .find_map(|p| j.pointer(p)?.as_str().map(str::to_string))
         })
-        .unwrap_or_else(|| body.trim().to_string());
+        .unwrap_or_else(|| body.trim().into());
     let detail = elide(&detail, MAX_ERROR_BODY_CHARS);
-
     let hint = match status.as_u16() {
         401 | 403 => " - check the API key in KITE_OPENAI_API_KEY or OPENAI_API_KEY",
         404 => " - check the model in KITE_OPENAI_MODEL and the base URL",
         429 => " - rate limited or out of quota",
         _ => "",
     };
-
-    if detail.is_empty() {
-        format!("AI request failed ({status}){hint}")
-    } else {
-        format!("AI request failed ({status}): {detail}{hint}")
-    }
+    let sep = if detail.is_empty() { "" } else { ": " };
+    format!("AI request failed ({status}){sep}{detail}{hint}")
 }
-
 fn elide(text: &str, max_chars: usize) -> String {
-    let mut elided: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        elided.push('…');
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
-    elided
+    out
 }
-
-fn url_uses_portkey(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|url| {
-        url.host_str()
-            .is_some_and(|host| host == "portkey.ai" || host.ends_with(".portkey.ai"))
+fn host_is(url: &str, domain: &str) -> bool {
+    let suf = format!(".{domain}");
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.host_str()
+            .is_some_and(|h| h == domain || h.ends_with(&suf))
     })
 }
-
-/// Where requests go, how they authenticate, and how long each may take.
-struct OpenAiConfig {
-    responses_url: String,
-    model: String,
-    api_key: String,
-    timeout: Duration,
+fn url_uses_portkey(url: &str) -> bool {
+    host_is(url, "portkey.ai")
 }
-
-impl OpenAiConfig {
-    fn from_env() -> Result<Self> {
-        let base_url = first_non_empty_env(&[
-            "KITE_OPENAI_URL",
-            "KITE_OPENAI_BASE_URL",
-            "OPENAI_URL",
-            "OPENAI_BASE_URL",
-        ])
-        .unwrap_or_else(|| DEFAULT_OPENAI_URL.to_string());
-        let responses_url = format!("{}/responses", normalize_openai_base_url(&base_url));
-
-        let model = first_non_empty_env(&["KITE_OPENAI_MODEL", "OPENAI_MODEL"])
-            .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
-
-        let api_key = first_non_empty_env(api_key_names(&responses_url)).context(
-            "No OpenAI API key found in KITE_OPENAI_API_KEY, OPENAI_API_KEY, KITE_API_KEY, or OPENAI_KEY. AI_GATEWAY_API_KEY is only used together with a base URL other than OpenAI's, such as KITE_OPENAI_URL",
-        )?;
-
-        Ok(Self {
-            responses_url,
-            model,
-            api_key,
-            timeout: env_duration_secs("KITE_OPENAI_TIMEOUT_SECS", DEFAULT_OPENAI_TIMEOUT_SECS)?,
-        })
-    }
+fn config_from_env() -> Result<OpenAiConfig> {
+    let urls = [
+        "KITE_OPENAI_URL",
+        "KITE_OPENAI_BASE_URL",
+        "OPENAI_URL",
+        "OPENAI_BASE_URL",
+    ];
+    let base = first_env(&urls).unwrap_or_else(|| "https://api.openai.com/v1".into());
+    let responses_url = format!("{}/responses", normalize_openai_base_url(&base));
+    let model =
+        first_env(&["KITE_OPENAI_MODEL", "OPENAI_MODEL"]).unwrap_or_else(|| "gpt-5.4".into());
+    let no_key = "No OpenAI API key found in KITE_OPENAI_API_KEY, OPENAI_API_KEY, KITE_API_KEY, or OPENAI_KEY. AI_GATEWAY_API_KEY is only used together with a base URL other than OpenAI's, such as KITE_OPENAI_URL";
+    let api_key = first_env(api_key_names(&responses_url)).context(no_key)?;
+    let timeout = Duration::from_secs(env_positive("KITE_OPENAI_TIMEOUT_SECS", 120, "timeout")?);
+    Ok(OpenAiConfig {
+        url: responses_url,
+        model,
+        api_key,
+        timeout,
+    })
 }
-
-/// Where Kite looks for the API key, in order. A gateway's key is meant for
-/// that gateway, so it is never offered to OpenAI, on any of its hosts, even
-/// when a base URL names one.
 fn api_key_names(responses_url: &str) -> &'static [&'static str] {
     const NAMES: &[&str] = &[
         "KITE_OPENAI_API_KEY",
@@ -478,641 +291,297 @@ fn api_key_names(responses_url: &str) -> &'static [&'static str] {
         "OPENAI_KEY",
         "AI_GATEWAY_API_KEY",
     ];
-    let openai = reqwest::Url::parse(responses_url).is_ok_and(|url| {
-        url.host_str()
-            .is_some_and(|host| host == "openai.com" || host.ends_with(".openai.com"))
-    });
-    if openai {
-        &NAMES[..NAMES.len() - 1]
+    if host_is(responses_url, "openai.com") {
+        &NAMES[..4]
     } else {
         NAMES
     }
 }
-
 fn normalize_openai_base_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
-    if let Some(stripped) = base.strip_suffix("/responses") {
-        stripped.to_string()
-    } else if let Some(stripped) = base.strip_suffix("/chat/completions") {
-        stripped.to_string()
+    if let Some(s) = base
+        .strip_suffix("/responses")
+        .or_else(|| base.strip_suffix("/chat/completions"))
+    {
+        s.into()
     } else if base.ends_with("/v1") {
-        base.to_string()
+        base.into()
     } else {
         format!("{base}/v1")
     }
 }
-
-/// Pulls the reply text out of a Responses API payload, tolerating structured
-/// output items, plain text items, and chat-completions-shaped proxies. Only
-/// message items hold the answer: a reasoning item can carry text as well,
-/// and that is the model thinking, often in brackets and braces of its own.
-fn extract_openai_output_text(json: &serde_json::Value) -> std::result::Result<String, AiError> {
-    if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
-        let detail = error.get("message").and_then(|value| value.as_str());
-        return Err(AiError::new(
-            format!(
-                "AI response failed: {}",
-                elide(
-                    detail.unwrap_or("unknown provider error"),
-                    MAX_ERROR_BODY_CHARS
-                )
-            ),
-            matches!(
-                error.get("code").and_then(|value| value.as_str()),
-                Some("server_error" | "rate_limit_exceeded")
-            ),
-        ));
+fn extract_openai_output_text(json: &Value) -> std::result::Result<String, AiError> {
+    let fail = |msg, retry| Err(AiError::new(msg, retry));
+    if let Some(err) = json.get("error").filter(|e| !e.is_null()) {
+        let msg = err["message"].as_str().unwrap_or("unknown provider error");
+        let d = elide(msg, MAX_ERROR_BODY_CHARS);
+        let retry = matches!(
+            err["code"].as_str(),
+            Some("server_error" | "rate_limit_exceeded")
+        );
+        return fail(format!("AI response failed: {d}"), retry);
     }
-    if let Some(status) = json.get("status").and_then(|value| value.as_str())
-        && status != "completed"
-    {
-        let reason = json
+    if let Some(st) = json["status"].as_str().filter(|&s| s != "completed") {
+        let r = json
             .pointer("/incomplete_details/reason")
-            .and_then(|value| value.as_str())
-            .unwrap_or(status);
-        return Err(AiError::new(
-            format!(
-                "AI response did not complete: {}",
-                elide(reason, MAX_ERROR_BODY_CHARS)
-            ),
-            false,
-        ));
+            .and_then(Value::as_str)
+            .unwrap_or(st);
+        let r = elide(r, MAX_ERROR_BODY_CHARS);
+        return fail(format!("AI response did not complete: {r}"), false);
     }
-    if let Some(text) = json.get("output_text").and_then(|v| v.as_str()) {
-        return Ok(text.to_string());
+    if let Some(text) = json["output_text"].as_str() {
+        return Ok(text.into());
     }
-
     let mut text = String::new();
-    for item in json
-        .get("output")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        // Proxies that leave an item untyped still have it read.
-        let kind = item.get("type").and_then(|kind| kind.as_str());
-        if kind.is_some_and(|kind| kind != "message") {
+    for item in json["output"].as_array().into_iter().flatten() {
+        if item["type"].as_str().is_some_and(|k| k != "message") {
             continue;
         }
-        for content in item
-            .get("content")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
-            if let Some(structured) = content.get("json") {
-                return Ok(structured.to_string());
+        for c in item["content"].as_array().into_iter().flatten() {
+            if let Some(s) = c.get("json") {
+                return Ok(s.to_string());
             }
-            if let Some(refusal) = content.get("refusal").and_then(|v| v.as_str()) {
-                return Err(AiError::new(
-                    format!(
-                        "AI refused the request: {}",
-                        elide(refusal, MAX_ERROR_BODY_CHARS)
-                    ),
-                    false,
-                ));
+            if let Some(r) = c["refusal"].as_str() {
+                let r = elide(r, MAX_ERROR_BODY_CHARS);
+                return fail(format!("AI refused the request: {r}"), false);
             }
-            if let Some(part) = content.get("text").and_then(|v| v.as_str()) {
+            if let Some(part) = c["text"].as_str() {
                 text.push_str(part);
             }
         }
     }
-
     if text.is_empty()
-        && let Some(content) = json
+        && let Some(c) = json
             .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
     {
-        text.push_str(content);
+        text.push_str(c);
     }
     if text.is_empty() {
-        return Err(AiError::new(
-            "AI response contained no output text".to_string(),
-            true,
-        ));
+        return fail("AI response contained no output text".into(), true);
     }
     Ok(text)
 }
-
-fn first_non_empty_env(keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        env::var(key)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+fn first_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        let v = env::var(k).ok()?;
+        let t = v.trim();
+        (!t.is_empty()).then(|| t.into())
     })
 }
-
-fn env_duration_secs(key: &str, default_secs: u64) -> Result<Duration> {
-    let Some(raw) = first_non_empty_env(&[key]) else {
-        return Ok(Duration::from_secs(default_secs));
-    };
-
-    parse_positive(&raw)
-        .map(Duration::from_secs)
-        .with_context(|| format!("Invalid timeout in {key}"))
+fn env_positive(key: &str, default: u64, what: &str) -> Result<u64> {
+    match first_env(&[key]) {
+        Some(raw) => parse_positive(&raw).with_context(|| format!("Invalid {what} in {key}")),
+        None => Ok(default),
+    }
 }
-
 fn parse_positive(raw: &str) -> Result<u64> {
     let value: u64 = raw.trim().parse()?;
-    if value == 0 {
-        anyhow::bail!("the value must be greater than zero");
-    }
+    ensure!(value > 0, "the value must be greater than zero");
     Ok(value)
 }
-
-/// Model text reaches the terminal, Git and GitHub. A control character can
-/// redraw the preview so it no longer shows what is written, and a NUL cannot
-/// be passed to a command at all, so only newlines and tabs are kept.
 pub(crate) fn without_control_characters(text: &str) -> String {
     text.chars()
-        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
 }
-
-/// Extracts the first balanced JSON value delimited by `open`/`close` from
-/// free-form model output, skipping brackets inside string literals.
 pub(crate) fn extract_json_block(raw: &str, open: char, close: char) -> Option<&str> {
-    let mut start_idx: Option<usize> = None;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
+    let (mut start, mut depth, mut in_str, mut esc) = (None, 0usize, false, false);
     for (idx, ch) in raw.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
+        if in_str {
+            if esc {
+                esc = false;
             } else if ch == '\\' {
-                escaped = true;
+                esc = true;
             } else if ch == '"' {
-                in_string = false;
+                in_str = false;
             }
             continue;
         }
-
         match ch {
-            '"' => in_string = true,
+            '"' => in_str = true,
             c if c == open => {
-                start_idx.get_or_insert(idx);
+                start.get_or_insert(idx);
                 depth += 1;
             }
             c if c == close && depth > 0 => {
                 depth -= 1;
-                if depth == 0
-                    && let Some(start) = start_idx
-                {
-                    return Some(&raw[start..=idx]);
+                if depth == 0 {
+                    return start.map(|s| &raw[s..=idx]);
                 }
             }
             _ => {}
         }
     }
-
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{accept_ai_request, respond_json};
-    use serde_json::json;
+    use crate::test_support::{accept_ai_request, ehas, has, respond_json, serve_ai};
+    use reqwest::StatusCode;
 
-    fn local_response(payload: serde_json::Value) -> std::result::Result<String, AiError> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            respond_json(accept_ai_request(&listener), &payload);
-        });
-        let config = OpenAiConfig {
-            responses_url: url,
-            model: "test-model".to_string(),
-            api_key: "test-key".to_string(),
+    fn send_to(url: &str) -> std::result::Result<String, AiError> {
+        let cfg = OpenAiConfig {
+            url: url.into(),
+            model: "test-model".into(),
+            api_key: "test-key".into(),
             timeout: Duration::from_secs(5),
         };
-        let result = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
-            .block_on(send_responses(http_client().unwrap(), &config, json!({})));
-        server.join().unwrap();
-        result
+            .unwrap();
+        rt.block_on(send_responses(http_client().unwrap(), &cfg, json!({})))
+    }
+    fn local(payload: Value) -> std::result::Result<String, AiError> {
+        serve_ai(
+            move |l| respond_json(accept_ai_request(&l), &payload),
+            |u| send_to(&format!("{u}/v1/responses")),
+        )
     }
 
-    /// The failure from an endpoint on port 1, where nothing listens.
-    fn unreachable(responses_url: &str) -> AiError {
-        let config = OpenAiConfig {
-            responses_url: responses_url.to_string(),
-            model: "test-model".to_string(),
-            api_key: "test-key".to_string(),
-            timeout: Duration::from_secs(5),
-        };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(send_responses(http_client().unwrap(), &config, json!({})))
-            .expect_err("nothing listens on port 1")
-    }
-
-    /// reqwest's own message names only the URL, which leaves a user unable
-    /// to tell a refused connection from a timeout or a DNS failure.
     #[test]
-    fn an_unreachable_endpoint_says_why() {
-        let error = unreachable("http://127.0.0.1:1/v1/responses");
-
+    fn http_responses_and_endpoint_errors() {
+        let e = send_to("http://127.0.0.1:1/v1/responses").unwrap_err();
         assert!(
-            error.message.to_ascii_lowercase().contains("refused"),
+            e.0.to_ascii_lowercase().contains("refused") && e.1,
             "{}",
-            error.message
+            e.0
         );
-        assert!(error.retryable);
-    }
-
-    /// A basic-auth gateway is configured with its credentials in the URL.
-    #[test]
-    fn credentials_in_the_endpoint_url_stay_out_of_messages() {
-        let error = unreachable("http://gateway:hunter2@127.0.0.1:1/v1/responses");
-
-        assert!(
-            error.message.contains("http://127.0.0.1:1/v1/responses"),
-            "{}",
-            error.message
-        );
-        assert!(!error.message.contains("hunter2"), "{}", error.message);
-        // The port is out of range, so this one cannot be taken apart.
+        let e = send_to("http://gateway:hunter2@127.0.0.1:1/v1/responses").unwrap_err();
+        let exp = "http://127.0.0.1:1/v1/responses";
+        assert!(e.0.contains(exp) && !e.0.contains("hunter2"), "{}", e.0);
         assert!(!endpoint_name("http://gateway:hunter2@127.0.0.1:99999").contains("hunter2"));
+        let p = json!({ "status": "completed", "output": [{ "content": [{ "type": "output_text", "text": "{\"groups\":" }, { "type": "output_text", "text": "[]}" }] }] });
+        assert_eq!(local(p).unwrap(), r#"{"groups":[]}"#);
+        let e = local(json!({ "status": "failed", "error": { "code": "server_error", "message": "The provider could not complete this request" } })).unwrap_err();
+        assert!(e.0.contains("The provider could not complete this request") && e.1);
+        let inc = local(json!({ "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" }, "output_text": "{\"groups\":[]}" })).unwrap_err();
+        assert!(inc.0.contains("max_output_tokens") && !inc.1);
+        let refu = local(json!({ "status": "completed", "output": [{ "content": [{ "type": "refusal", "refusal": "Cannot process this request" }] }] })).unwrap_err();
+        assert!(refu.0.contains("Cannot process this request") && !refu.1);
     }
 
     #[test]
-    fn a_gateway_key_is_not_offered_to_the_default_endpoint() {
-        let openai = api_key_names("https://api.openai.com/v1/responses");
-        let gateway = api_key_names("https://gateway.example/v1/responses");
-        assert!(!openai.contains(&"AI_GATEWAY_API_KEY"));
-        assert_eq!(gateway.last(), Some(&"AI_GATEWAY_API_KEY"));
-        // Everything else is looked up the same way for either endpoint.
-        assert_eq!(openai, &gateway[..4]);
-        // OpenAI's regional hosts are OpenAI too.
-        assert_eq!(
-            api_key_names("https://eu.api.openai.com/v1/responses"),
-            openai
-        );
-    }
-
-    /// vLLM and other servers for open reasoning models send the thinking as
-    /// a `reasoning` item with text content, ahead of the message.
-    #[test]
-    fn reasoning_items_are_not_part_of_the_reply() {
-        let answer = r#"{"title":"feat: final answer","body":"The real body."}"#;
-        let payload = json!({
-            "status": "completed",
-            "output": [
-                { "type": "reasoning", "summary": [], "content": [{
-                    "type": "reasoning_text",
-                    "text": "A first idea would be {\"title\":\"draft\",\"body\":\"not the answer\"} [too vague]. "
-                }] },
-                { "type": "message", "content": [{ "type": "output_text", "text": answer }] }
-            ]
-        });
-
-        assert_eq!(extract_openai_output_text(&payload).unwrap(), answer);
-    }
-
-    #[test]
-    fn response_text_in_multiple_parts_is_not_dropped() {
-        let reply = local_response(json!({
-            "status": "completed",
-            "output": [{ "content": [
-                { "type": "output_text", "text": "{\"groups\":" },
-                { "type": "output_text", "text": "[]}" }
-            ] }]
-        }))
-        .unwrap();
-
-        assert_eq!(reply, r#"{"groups":[]}"#);
-    }
-
-    #[test]
-    fn failed_response_reports_the_provider_error() {
-        let error = local_response(json!({
-            "status": "failed",
-            "error": { "code": "server_error", "message": "The provider could not complete this request" }
-        }))
-        .expect_err("a failed response is not model output");
-
-        assert!(
-            error
-                .to_string()
-                .contains("The provider could not complete this request")
-        );
-        assert!(error.retryable);
-    }
-
-    #[test]
-    fn incomplete_and_refused_responses_are_not_usable_output() {
-        let incomplete = local_response(json!({
-            "status": "incomplete",
-            "incomplete_details": { "reason": "max_output_tokens" },
-            "output_text": "{\"groups\":[]}"
-        }))
-        .expect_err("even valid JSON must not conceal an incomplete response");
-        assert!(incomplete.to_string().contains("max_output_tokens"));
-        assert!(!incomplete.retryable);
-
-        let refused = local_response(json!({
-            "status": "completed",
-            "output": [{ "content": [{ "type": "refusal", "refusal": "Cannot process this request" }] }]
-        }))
-        .expect_err("a refusal is not an empty model reply");
-        assert!(refused.to_string().contains("Cannot process this request"));
-        assert!(!refused.retryable);
-    }
-
-    #[test]
-    fn extract_json_block_ignores_brackets_inside_strings() {
-        let raw = r#"noise "[ignore]" before [{"message":"feat: add parser","files":["src/main.rs"]}] after"#;
-        let extracted = extract_json_block(raw, '[', ']').expect("array should be extracted");
-
-        assert_eq!(
-            extracted,
-            r#"[{"message":"feat: add parser","files":["src/main.rs"]}]"#
-        );
-    }
-
-    #[test]
-    fn extract_json_block_finds_objects_in_fenced_output() {
-        let raw = "```json\n{\"title\":\"feat: add pr\",\"body\":\"Adds [kt pr].\"}\n```";
-        let extracted = extract_json_block(raw, '{', '}').expect("object should be extracted");
-
-        assert_eq!(
-            extracted,
-            r#"{"title":"feat: add pr","body":"Adds [kt pr]."}"#
-        );
-    }
-
-    #[test]
-    fn extract_openai_output_text_prefers_structured_json() {
-        let payload = json!({
-            "output": [
-                { "content": [ { "json": { "groups": [] } } ] }
-            ]
-        });
-
-        assert_eq!(
-            extract_openai_output_text(&payload).unwrap(),
-            r#"{"groups":[]}"#
-        );
-    }
-
-    #[test]
-    fn extract_openai_output_text_falls_back_to_output_text_and_chat_shapes() {
-        let output_text = json!({ "output_text": "hello" });
-        assert_eq!(extract_openai_output_text(&output_text).unwrap(), "hello");
-
-        let chat = json!({ "choices": [ { "message": { "content": "from proxy" } } ] });
-        assert_eq!(extract_openai_output_text(&chat).unwrap(), "from proxy");
-    }
-
-    #[test]
-    fn normalize_openai_base_url_handles_common_shapes() {
-        assert_eq!(
-            normalize_openai_base_url("https://api.openai.com/v1/responses"),
-            "https://api.openai.com/v1"
-        );
-        assert_eq!(
-            normalize_openai_base_url("https://proxy.dev/v1/chat/completions"),
-            "https://proxy.dev/v1"
-        );
-        assert_eq!(
-            normalize_openai_base_url("https://api.openai.com/v1/"),
-            "https://api.openai.com/v1"
-        );
-        assert_eq!(
-            normalize_openai_base_url("https://proxy.dev"),
-            "https://proxy.dev/v1"
-        );
-    }
-
-    #[test]
-    fn parse_positive_accepts_positive_integers() {
-        assert_eq!(parse_positive("120").expect("timeout should parse"), 120);
-        assert_eq!(
-            parse_positive(" 45 ").expect("trimmed timeout should parse"),
-            45
-        );
-    }
-
-    #[test]
-    fn parse_positive_rejects_zero_and_invalid_values() {
-        let zero = parse_positive("0").expect_err("zero should fail");
-        assert!(format!("{zero:#}").contains("greater than zero"));
-
-        let invalid = parse_positive("slow").expect_err("non-number should fail");
-        assert!(format!("{invalid:#}").contains("invalid digit"));
-    }
-
-    #[test]
-    fn only_provider_failures_wait_before_a_retry() {
-        let throttled = |retry_after| -> anyhow::Error {
-            AiError {
-                retry_after,
-                ..AiError::new("AI request failed (429 Too Many Requests)", true)
-            }
-            .into()
-        };
-        assert_eq!(retry_delay(&throttled(None), 0), Duration::from_secs(1));
-        assert_eq!(retry_delay(&throttled(None), 1), Duration::from_secs(2));
-        // The provider's own estimate wins, within reason.
-        let asked = Some(Duration::from_millis(7_500));
-        assert_eq!(
-            retry_delay(&throttled(asked), 0),
-            Duration::from_millis(7_500)
-        );
-        let unreasonable = Some(Duration::from_secs(3_600));
-        assert_eq!(retry_delay(&throttled(unreasonable), 0), MAX_RETRY_DELAY);
-        // A reply that failed validation will not improve by waiting.
-        let invalid = anyhow::anyhow!("Model reply contained no commit groups");
-        assert_eq!(retry_delay(&invalid, 1), Duration::ZERO);
-    }
-
-    #[test]
-    fn describe_api_failure_surfaces_the_endpoints_own_message() {
-        // `error_for_status` threw this away, leaving users with a bare status
-        // code and no way to tell why the AI never worked.
-        let body = r#"{"error":{"message":"Invalid schema for response_format 'commit_groups'.","type":"invalid_request_error"}}"#;
-        let described = describe_api_failure(reqwest::StatusCode::BAD_REQUEST, body);
-
-        assert!(described.contains("400 Bad Request"));
-        assert!(described.contains("Invalid schema for response_format 'commit_groups'."));
-    }
-
-    #[test]
-    fn describe_api_failure_adds_hints_and_survives_non_json_bodies() {
-        let unauthorized = describe_api_failure(
-            reqwest::StatusCode::UNAUTHORIZED,
-            r#"{"error":{"message":"Incorrect API key."}}"#,
-        );
-        assert!(unauthorized.contains("check the API key"));
-
-        let not_found = describe_api_failure(reqwest::StatusCode::NOT_FOUND, "<html>nope</html>");
-        assert!(not_found.contains("<html>nope</html>"));
-        assert!(not_found.contains("check the model"));
-
-        let empty = describe_api_failure(reqwest::StatusCode::BAD_GATEWAY, "");
-        assert_eq!(empty, "AI request failed (502 Bad Gateway)");
-    }
-
-    #[test]
-    fn only_transient_statuses_are_worth_retrying() {
-        // Repeating a rejected key or an unsupported schema just makes the
-        // user wait three times as long for the same failure.
-        for code in [400, 401, 403, 404, 422] {
-            let status = reqwest::StatusCode::from_u16(code).expect("valid status");
-            assert!(!is_retryable_status(status), "{code} should not retry");
-        }
-        for code in [408, 409, 425, 429, 500, 502, 503] {
-            let status = reqwest::StatusCode::from_u16(code).expect("valid status");
-            assert!(is_retryable_status(status), "{code} should retry");
-        }
-    }
-
-    #[test]
-    fn parse_failures_stay_retryable() {
-        let parse_failure = anyhow::anyhow!("Model reply contained no commit groups");
-        assert!(is_retryable(&parse_failure));
-
-        let hard_failure: anyhow::Error =
-            AiError::new("AI request failed (401 Unauthorized)", false).into();
-        assert!(!is_retryable(&hard_failure));
-    }
-
-    #[test]
-    fn retry_hints_are_read_from_either_header() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        assert_eq!(requested_retry_delay(&headers), None);
-        headers.insert("retry-after", "3".parse().unwrap());
-        assert_eq!(
-            requested_retry_delay(&headers),
-            Some(Duration::from_secs(3))
-        );
-        headers.insert("retry-after-ms", "250".parse().unwrap());
-        assert_eq!(
-            requested_retry_delay(&headers),
-            Some(Duration::from_millis(250))
-        );
-        // An HTTP date is legal but rare; it falls back to Kite's own backoff.
-        headers.remove("retry-after-ms");
-        headers.insert(
-            "retry-after",
-            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
-        );
-        assert_eq!(requested_retry_delay(&headers), None);
-    }
-
-    #[test]
-    fn elide_truncates_on_character_boundaries() {
-        assert_eq!(elide("héllo", 10), "héllo");
-        assert_eq!(elide("héllo", 2), "hé…");
-    }
-
-    #[test]
-    fn url_uses_portkey_detects_portkey_hosts_case_insensitively() {
+    fn response_extraction_urls_and_parsing() {
+        let o = api_key_names("https://api.openai.com/v1/responses");
+        let g = api_key_names("https://gateway.example/v1/responses");
+        assert!(!o.contains(&"AI_GATEWAY_API_KEY") && g.last() == Some(&"AI_GATEWAY_API_KEY"));
+        assert!(o == &g[..4] && api_key_names("https://eu.api.openai.com/v1/responses") == o);
+        let ex = extract_openai_output_text;
+        let ans = r#"{"title":"feat: final answer","body":"The real body."}"#;
+        let p = json!({ "status": "completed", "output": [{ "type": "reasoning", "summary": [], "content": [{ "type": "reasoning_text", "text": "A first idea would be {\"title\":\"draft\",\"body\":\"not the answer\"} [too vague]. " }] }, { "type": "message", "content": [{ "type": "output_text", "text": ans }] }] });
+        assert_eq!(ex(&p).unwrap(), ans);
+        let jv = json!({ "output": [{ "content": [{ "json": { "groups": [] } }] }] });
+        assert_eq!(ex(&jv).unwrap(), r#"{"groups":[]}"#);
+        assert_eq!(ex(&json!({ "output_text": "hello" })).unwrap(), "hello");
+        let ch = json!({ "choices": [{ "message": { "content": "from proxy" } }] });
+        assert_eq!(ex(&ch).unwrap(), "from proxy");
+        let b1 = r#"noise "[ignore]" before [{"message":"feat: add parser","files":["src/main.rs"]}] after"#;
+        let e1 = r#"[{"message":"feat: add parser","files":["src/main.rs"]}]"#;
+        assert_eq!(extract_json_block(b1, '[', ']').unwrap(), e1);
+        let b2 = "```json\n{\"title\":\"feat: add pr\",\"body\":\"Adds [kt pr].\"}\n```";
+        let e2 = r#"{"title":"feat: add pr","body":"Adds [kt pr]."}"#;
+        assert_eq!(extract_json_block(b2, '{', '}').unwrap(), e2);
+        let b3 = "```json\n{\"title\":\"fix: handle \\\"}\\\" & 12\\\"\",\"body\":\"ok\"}\n```";
+        let e3 = r#"{"title":"fix: handle \"}\" & 12\"","body":"ok"}"#;
+        assert_eq!(extract_json_block(b3, '{', '}').unwrap(), e3);
+        let (oa, pr) = ("https://api.openai.com/v1", "https://proxy.dev/v1");
+        let n = |a, b| assert_eq!(normalize_openai_base_url(a), b);
+        n("https://api.openai.com/v1/responses", oa);
+        n("https://proxy.dev/v1/chat/completions", pr);
+        n("https://api.openai.com/v1/", oa);
+        n("https://proxy.dev", pr);
+        assert!(parse_positive("120").unwrap() == 120 && parse_positive(" 45 ").unwrap() == 45);
+        ehas(parse_positive("0"), "greater than zero");
+        ehas(parse_positive("slow"), "invalid digit");
+        assert!(elide("héllo", 10) == "héllo" && elide("héllo", 2) == "hé…");
         assert!(url_uses_portkey("https://example.PortKey.ai/v1/responses"));
-        assert!(!url_uses_portkey("https://api.openai.com/v1/responses"));
-        assert!(!url_uses_portkey("https://example.com/portkey/responses"));
-        assert!(!url_uses_portkey(
-            "https://portkey.ai.example.com/v1/responses"
-        ));
-    }
-
-    #[test]
-    fn mentions_format_rejection_spots_the_bedrock_anthropic_refusal() {
-        // The exact 400 a Bedrock-hosted Anthropic model returns for `format`.
-        let body = r#"{"error":{"message":"bedrock error: The model returned the following errors: output_config.format: Extra inputs are not permitted"}}"#;
-        assert!(mentions_format_rejection(body));
-
-        // An unrelated 400 must not trigger the JSON-object fallback.
-        let unrelated =
-            r#"{"error":{"message":"Invalid schema for response_format 'commit_groups'."}}"#;
-        assert!(!mentions_format_rejection(unrelated));
-        assert!(!mentions_format_rejection(
-            "reasoning: Extra inputs are not permitted"
-        ));
-        // Pydantic's footer mentions "information", which holds "format".
-        let pydantic = "1 validation error for ResponsesRequest\nreasoning\n  Extra inputs are not permitted [type=extra_forbidden, input_value={'effort': 'low'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.9/v/extra_forbidden";
-        assert!(!mentions_format_rejection(pydantic));
-        assert_eq!(
-            rejected_field(reqwest::StatusCode::BAD_REQUEST, pydantic),
-            Some(OptionalField::Reasoning)
-        );
-    }
-
-    #[test]
-    fn rejected_field_names_what_to_drop_and_nothing_else() {
-        let bad_request = reqwest::StatusCode::BAD_REQUEST;
-        // Verbatim OpenAI replies: a model without reasoning, and an effort it lacks.
-        let unsupported_parameter = r#"{"error": {"message": "Unsupported parameter: 'reasoning.effort' is not supported with this model.", "type": "invalid_request_error", "param": "reasoning.effort", "code": "unsupported_parameter"}}"#;
-        let unsupported_value = r#"{"error": {"message": "Unsupported value: 'none' is not supported with the 'gpt-5-mini' model.", "type": "invalid_request_error", "param": "reasoning.effort", "code": "unsupported_value"}}"#;
-        for body in [
-            unsupported_parameter,
-            unsupported_value,
-            "reasoning: Extra inputs are not permitted",
+        for u in [
+            "https://api.openai.com/v1/responses",
+            "https://example.com/portkey/responses",
+            "https://portkey.ai.example.com/v1/responses",
         ] {
-            assert_eq!(
-                rejected_field(bad_request, body),
-                Some(OptionalField::Reasoning),
-                "{body}"
-            );
+            assert!(!url_uses_portkey(u));
         }
-        assert_eq!(
-            rejected_field(
-                bad_request,
-                "bedrock error: output_config.format: Extra inputs are not permitted"
-            ),
-            Some(OptionalField::Format)
-        );
-
-        // Other failures, and a reasoning complaint that isn't a 400, stay fatal.
-        let unrelated =
-            r#"{"error": {"message": "Invalid schema", "param": "text.format.schema"}}"#;
-        assert_eq!(rejected_field(bad_request, unrelated), None);
-        assert_eq!(
-            rejected_field(reqwest::StatusCode::UNAUTHORIZED, unsupported_parameter),
-            None
-        );
     }
 
     #[test]
-    fn request_body_carries_the_effort_and_the_schema_mode() {
-        let request = Request {
-            system: "You are terse.".to_string(),
-            user: "Group the files.".to_string(),
-            schema_name: "commit_groups".to_string(),
+    fn retries_failure_hints_and_request_shaping() {
+        let thr = |ra| {
+            let msg = "AI request failed (429 Too Many Requests)".into();
+            anyhow::Error::from(AiError(msg, true, None, ra))
+        };
+        assert_eq!(retry_delay(&thr(None), 0), Duration::from_secs(1));
+        assert_eq!(retry_delay(&thr(None), 1), Duration::from_secs(2));
+        let d = Duration::from_millis(7_500);
+        assert_eq!(retry_delay(&thr(Some(d)), 0), d);
+        let hr = Duration::from_secs(3_600);
+        assert_eq!(retry_delay(&thr(Some(hr)), 0), MAX_RETRY_DELAY);
+        let ng = anyhow::anyhow!("Model reply contained no commit groups");
+        assert!(retry_delay(&ng, 1) == Duration::ZERO && is_retryable(&ng));
+        let unauth = AiError::new("AI request failed (401 Unauthorized)", false);
+        assert!(!is_retryable(&unauth.into()));
+        let df = describe_api_failure;
+        let br = StatusCode::BAD_REQUEST;
+        let raw = r#"{"error":{"message":"Invalid schema for response_format 'commit_groups'.","type":"invalid_request_error"}}"#;
+        let s = df(br, raw);
+        has(&s, "400 Bad Request");
+        has(&s, "Invalid schema for response_format 'commit_groups'.");
+        let ua_raw = r#"{"error":{"message":"Incorrect API key."}}"#;
+        has(&df(StatusCode::UNAUTHORIZED, ua_raw), "check the API key");
+        let nf = df(StatusCode::NOT_FOUND, "<html>nope</html>");
+        assert!(nf.contains("<html>nope</html>") && nf.contains("check the model"));
+        let bg = df(StatusCode::BAD_GATEWAY, "");
+        assert_eq!(bg, "AI request failed (502 Bad Gateway)");
+        for c in [400, 401, 403, 404, 422] {
+            assert!(!is_retryable_status(StatusCode::from_u16(c).unwrap()));
+        }
+        for c in [408, 409, 425, 429, 500, 502, 503] {
+            assert!(is_retryable_status(StatusCode::from_u16(c).unwrap()));
+        }
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(requested_retry_delay(&h), None);
+        h.insert("retry-after", "3".parse().unwrap());
+        assert_eq!(requested_retry_delay(&h), Some(Duration::from_secs(3)));
+        h.insert("retry-after-ms", "250".parse().unwrap());
+        assert_eq!(requested_retry_delay(&h), Some(Duration::from_millis(250)));
+        h.remove("retry-after-ms");
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap();
+        h.insert("retry-after", date);
+        assert_eq!(requested_retry_delay(&h), None);
+        let fmt_err = r#"{"error":{"message":"bedrock error: The model returned the following errors: output_config.format: Extra inputs are not permitted"}}"#;
+        assert!(mentions_format_rejection(fmt_err));
+        let pyd = "1 validation error for ResponsesRequest\nreasoning\n  Extra inputs are not permitted [type=extra_forbidden, input_value={'effort': 'low'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.9/v/extra_forbidden";
+        let inv = r#"{"error":{"message":"Invalid schema for response_format 'commit_groups'."}}"#;
+        for b in [inv, "reasoning: Extra inputs are not permitted", pyd] {
+            assert!(!mentions_format_rejection(b));
+        }
+        let p = r#"{"error": {"message": "Unsupported parameter: 'reasoning.effort' is not supported with this model.", "type": "invalid_request_error", "param": "reasoning.effort", "code": "unsupported_parameter"}}"#;
+        let v = r#"{"error": {"message": "Unsupported value: 'none' is not supported with the 'gpt-5-mini' model.", "type": "invalid_request_error", "param": "reasoning.effort", "code": "unsupported_value"}}"#;
+        for b in [pyd, p, v, "reasoning: Extra inputs are not permitted"] {
+            assert_eq!(rejected_field(br, b), Some(OptionalField::Reasoning));
+        }
+        let bed = "bedrock error: output_config.format: Extra inputs are not permitted";
+        assert_eq!(rejected_field(br, bed), Some(OptionalField::Format));
+        let sch = r#"{"error": {"message": "Invalid schema", "param": "text.format.schema"}}"#;
+        assert!(rejected_field(br, sch).is_none());
+        assert!(rejected_field(StatusCode::UNAUTHORIZED, p).is_none());
+        let req = Request {
+            system: "You are terse.".into(),
+            user: "Group the files.".into(),
+            schema_name: "commit_groups".into(),
             schema: json!({ "type": "object" }),
         };
-
-        let full = request_body("gpt-5.4", &request, true, Some("low"));
-        assert_eq!(full["reasoning"], json!({ "effort": "low" }));
-        assert!(full.get("text").is_some());
-
-        let stripped = request_body("gpt-4.1-mini", &request, false, None);
-        assert!(stripped.get("reasoning").is_none());
-        assert!(stripped.get("text").is_none());
-    }
-
-    #[test]
-    fn prompt_schema_body_omits_the_rejected_format_field_entirely() {
-        let request = Request {
-            system: "You are terse.".to_string(),
-            user: "Group the files.".to_string(),
-            schema_name: "commit_groups".to_string(),
-            schema: json!({ "type": "object" }),
-        };
-        let body = prompt_schema_body("@bedrock-au/au.anthropic.claude-opus-4-8", &request);
-
-        assert!(body.get("text").is_none());
-        let instructions = body["instructions"].as_str().expect("instructions string");
-        assert!(instructions.contains("You are terse."));
-        assert!(instructions.contains("JSON Schema"));
-        assert!(instructions.contains("\"type\":\"object\""));
+        let full = request_body("gpt-5.4", &req, true, Some("low"));
+        assert!(full["reasoning"] == json!({ "effort": "low" }) && full.get("text").is_some());
+        let stripped = request_body("gpt-4.1-mini", &req, false, None);
+        assert!(stripped.get("reasoning").is_none() && stripped.get("text").is_none());
+        let body = prompt_schema_body("@bedrock-au/au.anthropic.claude-opus-4-8", &req);
+        let i = body["instructions"].as_str().unwrap();
+        assert!(body.get("text").is_none() && i.contains("You are terse."));
+        assert!(i.contains("JSON Schema") && i.contains("\"type\":\"object\""));
     }
 }

@@ -1,223 +1,353 @@
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    ops::Deref,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 pub(crate) fn acquire_cwd_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 pub(crate) struct TempDir {
     pub(crate) path: PathBuf,
 }
-
-impl TempDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let unique = format!(
-            "{prefix}-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system time should be after unix epoch")
-                .as_nanos(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&path).expect("temp directory should be created");
-        Self { path }
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
-
+impl Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+impl TempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let (pid, id) = (std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{ns}-{id}"));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
 
+pub(crate) trait RepoExt {
+    fn r(&self) -> &Path;
+    fn git(&self, args: &[&str]) -> String {
+        git(self.r(), args)
+    }
+    fn g(&self, cmd: &str) -> String {
+        git(self.r(), &cmd.split_whitespace().collect::<Vec<_>>())
+    }
+    fn write(&self, path: &str, body: &str) {
+        let p = self.r().join(path);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, body).unwrap();
+    }
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.r().join(path)).unwrap()
+    }
+    fn rm(&self, path: &str) {
+        fs::remove_file(self.r().join(path)).unwrap()
+    }
+    fn cm(&self, msg: &str) {
+        self.git(&["commit", "-qm", msg]);
+    }
+    fn cam(&self, msg: &str) {
+        self.git(&["commit", "-qam", msg]);
+    }
+    fn ce(&self, msg: &str) {
+        self.git(&["commit", "-q", "--allow-empty", "-m", msg]);
+    }
+    fn cfg(&self, k: &str, v: &str) {
+        self.git(&["config", "--local", k, v]);
+    }
+    fn uref(&self, r: &str, s: &str) {
+        self.git(&["update-ref", r, s]);
+    }
+    fn co(&self, rev: &str) {
+        self.git(&["checkout", "-q", rev]);
+    }
+    fn add_remote(&self, n: &str, p: &Path) {
+        self.git(&["remote", "add", n, p.to_str().unwrap()]);
+    }
+    fn push_to(&self, rem: &str, spec: &str) {
+        self.git(&["push", "-q", rem, spec]);
+    }
+    fn clone_in(&self, src: &Path, dst: &str) {
+        self.git(&["clone", "-q", src.to_str().unwrap(), dst]);
+    }
+    fn stage(&self, path: &str, body: &str) {
+        self.write(path, body);
+        self.git(&["add", path]);
+    }
+    fn commit(&self, file: &str, body: &str, msg: &str) {
+        self.stage(file, body);
+        self.cm(msg);
+    }
+    fn ca(&self, msg: &str) {
+        self.g("add -A");
+        self.cm(msg);
+    }
+    fn save(&self, file: &str, body: &str) {
+        self.commit(file, body, "[kite] save 12:00:00")
+    }
+    fn show(&self, spec: &str) -> String {
+        self.git(&["show", spec])
+    }
+    fn rev(&self, r: &str) -> String {
+        self.git(&["rev-parse", r]).trim().into()
+    }
+    fn head(&self) -> String {
+        self.rev("HEAD")
+    }
+    fn tree_of(&self, rev: &str) -> String {
+        self.rev(&format!("{rev}^{{tree}}"))
+    }
+    fn tree(&self) -> String {
+        self.tree_of("HEAD")
+    }
+    fn status(&self) -> String {
+        self.g("status --porcelain")
+    }
+    fn clean(&self) -> bool {
+        self.status().trim().is_empty()
+    }
+    fn branch(&self) -> String {
+        self.g("rev-parse --abbrev-ref HEAD").trim().into()
+    }
+    fn sub(&self, rev: &str) -> String {
+        self.git(&["log", "-1", "--format=%s", rev]).trim().into()
+    }
+    fn log1(&self) -> String {
+        self.sub("HEAD")
+    }
+    fn sym(&self) -> String {
+        self.g("symbolic-ref HEAD")
+    }
+    fn in_cwd<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::env::set_current_dir(&self.0).unwrap();
+            }
+        }
+        let _r = Restore(std::env::current_dir().unwrap());
+        std::env::set_current_dir(self.r()).unwrap();
+        f()
+    }
+    fn hash(&self, data: &[u8]) -> String {
+        let mut c = Command::new("git");
+        c.args(["hash-object", "-w", "--stdin"])
+            .current_dir(self.r());
+        let mut h = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        h.stdin.take().unwrap().write_all(data).unwrap();
+        let o = h.wait_with_output().unwrap();
+        assert_ok(&o);
+        out(&o).trim().into()
+    }
+    fn sh(&self, name: &str, body: &str) {
+        let p = format!(".git/hooks/{name}");
+        self.write(&p, &format!("#!/bin/sh\n{body}\n"));
+        #[cfg(unix)]
+        chmod(&self.r().join(p), 0o755);
+    }
+    fn worktree(&self, rev: &str) -> (TempDir, PathBuf) {
+        let h = TempDir::new("kite-linked-wt");
+        let co = h.join("checkout");
+        let p = co.to_str().unwrap();
+        self.git(&["worktree", "add", "-q", "--detach", p, rev]);
+        (h, co)
+    }
+}
+impl RepoExt for Path {
+    fn r(&self) -> &Path {
+        self
+    }
+}
+
+pub(crate) fn sv(xs: &[&str]) -> Vec<String> {
+    xs.iter().map(|s| (*s).into()).collect()
+}
+pub(crate) fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+pub(crate) fn err_str(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+pub(crate) fn efmt<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
+    let Err(e) = r else { panic!("expected Err") };
+    format!("{e:#}")
+}
+pub(crate) fn ehas<T, E: std::fmt::Display>(r: Result<T, E>, n: &str) {
+    has(&efmt(r), n);
+}
+pub(crate) fn clear_ai_env(cmd: &mut Command, urls: bool) {
+    let mut keys = "KITE_OPENAI_API_KEY OPENAI_API_KEY KITE_API_KEY OPENAI_KEY AI_GATEWAY_API_KEY";
+    for _ in 0..1 + usize::from(urls) {
+        keys.split(' ').for_each(|k| _ = cmd.env_remove(k));
+        keys = "KITE_OPENAI_URL KITE_OPENAI_BASE_URL OPENAI_URL OPENAI_BASE_URL";
+    }
+}
+#[cfg(unix)]
+pub(crate) fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+}
+#[cfg(unix)]
+pub(crate) fn write_exec(dir: &Path, name: &str, script: &str) {
+    dir.write(name, script);
+    chmod(&dir.join(name), 0o755);
+}
+pub(crate) fn has(s: &str, needle: &str) {
+    assert!(s.contains(needle), "missing {needle:?} in:\n{s}");
+}
+pub(crate) fn has_all(s: &str, needles: &[&str]) {
+    needles.iter().for_each(|n| has(s, n));
+}
 pub(crate) fn git(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let o = Command::new("git")
         .args(args)
         .current_dir(repo)
         .output()
-        .expect("git command should run");
-
+        .expect("git");
     assert!(
-        output.status.success(),
-        "git {} failed: {}",
+        o.status.success(),
+        "git {}: {}",
         args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
+        err_str(&o)
     );
-
-    String::from_utf8_lossy_owned(output.stdout)
+    out(&o)
 }
-
-pub(crate) fn write_file(root: &Path, path: &str, contents: &str) {
-    let path = root.join(path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("parent directories should be created");
-    }
-    fs::write(path, contents).expect("test file should be written");
+pub(crate) fn assert_ok(o: &Output) {
+    assert!(o.status.success(), "{}\n{}", out(o), err_str(o));
 }
-
-pub(crate) fn with_repo_cwd<T>(repo: &Path, f: impl FnOnce() -> T) -> T {
-    struct RestoreCwd(PathBuf);
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).expect("should restore original cwd");
-        }
-    }
-
-    let _restore = RestoreCwd(std::env::current_dir().expect("current dir should resolve"));
-    std::env::set_current_dir(repo).expect("should enter temp repo");
-    f()
-}
-
-/// Waits up to ten seconds for one request to a fake AI endpoint and reads
-/// all of it, returning the connection so the test decides when, or whether,
-/// to answer. The deadline turns a CLI that never calls into a failure
-/// rather than a hung test.
 pub(crate) fn accept_ai_request(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let stream = loop {
+    let dl = Instant::now() + Duration::from_secs(10);
+    let s = loop {
         match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "the CLI never called the AI");
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < dl, "the CLI never called the AI");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => panic!("{error}"),
+            Err(e) => panic!("{e}"),
         }
     };
-    read_ai_request(&stream);
-    stream
+    read_ai_request(&s);
+    s
 }
-
-/// Reads one whole request from an accepted fake AI connection and returns
-/// its body.
 pub(crate) fn read_ai_request(stream: &TcpStream) -> Vec<u8> {
-    // BSD-derived systems, macOS included, hand the listener's non-blocking
-    // mode to accepted sockets. Linux does not, so CI alone cannot catch this.
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-
-    let mut reader = BufReader::new(stream);
-    let mut length = 0;
+    let (mut reader, mut len, mut line) = (BufReader::new(stream), 0, String::new());
     loop {
-        let mut line = String::new();
+        line.clear();
         assert_ne!(reader.read_line(&mut line).unwrap(), 0);
         if line == "\r\n" {
             break;
         }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap();
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap();
         }
     }
-    let mut body = vec![0; length];
+    let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
     body
 }
-
-/// Answers an accepted AI request with `body` as the whole JSON response.
 pub(crate) fn respond_json(mut stream: TcpStream, body: &serde_json::Value) {
     let body = body.to_string();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
 }
-
-/// Answers an accepted AI request with `reply` as the model's output text.
 pub(crate) fn respond_with_model_output(stream: TcpStream, reply: &serde_json::Value) {
-    respond_json(
-        stream,
-        &serde_json::json!({ "output_text": reply.to_string() }),
-    );
+    let v = serde_json::json!({ "output_text": reply.to_string() });
+    respond_json(stream, &v);
 }
-
-/// Creates a repository that ignores the developer's own Git setup: commit
-/// signing, a global hooks directory, or an init template would otherwise
-/// change what every test observes.
+pub(crate) fn serve_ai<T>(
+    server: impl FnOnce(TcpListener) + Send + 'static,
+    client: impl FnOnce(String) -> T,
+) -> T {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let h = std::thread::spawn(move || server(l));
+    let res = client(url);
+    h.join().unwrap();
+    res
+}
 pub(crate) fn init_isolated_repo(path: &Path) {
     git(path, &["init", "-q", "--template="]);
-    // Empty, as an ordinary repository's would be without its sample hooks.
     let hooks = path.join(".git/hooks");
-    fs::create_dir_all(&hooks).expect("hooks directory should be created");
-    let hooks = hooks.display().to_string();
-    let hooks = hooks.replace('\\', "\\\\").replace('"', "\\\"");
-    let config = format!(
-        "[user]\n\tname = Kite Test\n\temail = kite@example.com\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gpg]\n\tformat = openpgp\n[core]\n\thooksPath = \"{hooks}\"\n"
+    fs::create_dir_all(&hooks).unwrap();
+    let h = hooks.display().to_string();
+    let h = h.replace('\\', "\\\\").replace('"', "\\\"");
+    let cfg = format!(
+        "[user]\n\tname = Kite Test\n\temail = kite@example.com\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gpg]\n\tformat = openpgp\n[core]\n\thooksPath = \"{h}\"\n"
     );
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(path.join(".git/config"))
-        .expect("repository config should open");
-    std::io::Write::write_all(&mut file, config.as_bytes())
-        .expect("repository config should be written");
+    let p = path.join(".git/config");
+    let old = fs::read_to_string(&p).unwrap();
+    fs::write(p, old + &cfg).unwrap();
 }
-
 pub(crate) fn init_repo() -> TempDir {
-    let repo = TempDir::new("kite-test");
-    init_isolated_repo(&repo.path);
-
-    write_file(&repo.path, "tracked.txt", "base\n");
-    write_file(&repo.path, "other.txt", "base\n");
-    git(&repo.path, &["add", "tracked.txt", "other.txt"]);
-    git(&repo.path, &["commit", "-m", "chore: initial"]);
-
-    repo
+    let r = TempDir::new("kite-test");
+    init_isolated_repo(&r);
+    r.write("tracked.txt", "base\n");
+    r.write("other.txt", "base\n");
+    r.ca("chore: initial");
+    r
 }
-
-/// A repo wired to a bare `origin`, plus a branch that exists only on that
-/// remote - the shape that used to make `kt go` fork a divergent branch.
-pub(crate) fn init_repo_with_remote_branch(remote_branch: &str) -> (TempDir, TempDir) {
-    let remote = TempDir::new("kite-test-remote");
-    git(&remote.path, &["init", "--bare", "-q"]);
-
-    let repo = init_repo();
-    let remote_url = remote.path.display().to_string();
-    git(&repo.path, &["remote", "add", "origin", &remote_url]);
-    git(&repo.path, &["push", "-q", "origin", "HEAD"]);
-
-    git(&repo.path, &["checkout", "-q", "-b", remote_branch]);
-    write_file(&repo.path, "teammate.txt", "their work\n");
-    git(&repo.path, &["add", "teammate.txt"]);
-    git(&repo.path, &["commit", "-m", "feat: teammate work"]);
-    git(&repo.path, &["push", "-q", "origin", remote_branch]);
-
-    // Leave the branch on the remote only, as it would be for a colleague.
-    let default_branch = git(&repo.path, &["rev-parse", "--abbrev-ref", "@{-1}"]);
-    git(&repo.path, &["checkout", "-q", default_branch.trim()]);
-    git(&repo.path, &["branch", "-q", "-D", remote_branch]);
-    git(
-        &repo.path,
-        &[
-            "update-ref",
-            "-d",
-            &format!("refs/remotes/origin/{remote_branch}"),
-        ],
-    );
-
-    (repo, remote)
+pub(crate) fn saved_repo() -> TempDir {
+    let r = init_repo();
+    r.save("tracked.txt", "saved\n");
+    r
 }
-
+pub(crate) fn origin_repo() -> (TempDir, TempDir, String) {
+    let (r, remote) = (init_repo(), TempDir::new("kite-origin"));
+    remote.g("init -q --bare");
+    r.add_remote("origin", &remote);
+    let branch = r.branch();
+    r.push_to("origin", &branch);
+    (r, remote, branch)
+}
+pub(crate) fn init_repo_with_remote_branch(b: &str) -> (TempDir, TempDir) {
+    let (r, remote, def) = origin_repo();
+    r.g(&format!("checkout -q -b {b}"));
+    r.commit("teammate.txt", "their work\n", "feat: teammate work");
+    r.push_to("origin", b);
+    r.co(&def);
+    r.g(&format!("branch -q -D {b}"));
+    r.g(&format!("update-ref -d refs/remotes/origin/{b}"));
+    (r, remote)
+}
 pub(crate) fn init_root_kite_repo() -> TempDir {
-    let repo = TempDir::new("kite-test");
-    init_isolated_repo(&repo.path);
-
-    write_file(&repo.path, "tracked.txt", "base\n");
-    git(&repo.path, &["add", "tracked.txt"]);
-    git(&repo.path, &["commit", "-m", "[kite] save 12:00:00"]);
-
-    repo
+    let r = TempDir::new("kite-test");
+    init_isolated_repo(&r);
+    r.save("tracked.txt", "base\n");
+    r
 }
