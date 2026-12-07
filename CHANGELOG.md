@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026.12.07
+
+### Features
+
+- **pr:** open fork pull requests in the parent repository (#3) ([`8d990ec`](https://github.com/binbandit/kite/commit/8d990ec93548c4d08d972ed56ae79ff37fc369fb))
+- **cli:** add one-command shipping workflow (#7) ([`6bb9058`](https://github.com/binbandit/kite/commit/6bb9058d4bd0b31951afafd3c96c0aab4ddb7859))
+- **land:** add a granularity flag that lands saves into finer commits (#8) ([`6aa9191`](https://github.com/binbandit/kite/commit/6aa91919403379f5d535da28300a85d6c5bbd1b7))
+- **ship:** babysit the pull request with an agent until it merges (#13) ([`6dadb95`](https://github.com/binbandit/kite/commit/6dadb950a81f39eb51c90054adbe13ddfe0a5d5f))
+
+### Bug Fixes
+
+- collapse resolved Pullfrog reviews before approval (#5) ([`b399f89`](https://github.com/binbandit/kite/commit/b399f89663e7ae4055670f5d184bcd7c7eafdc29))
+- **release:** skip releases without Rust changes (#6) ([`6166160`](https://github.com/binbandit/kite/commit/6166160f398edf929947a831e21be6b050948a59))
+- **land:** delay stashing until a land is confirmed (#9) ([`5232e44`](https://github.com/binbandit/kite/commit/5232e447be01fdf5aa8f42c0ebb6b9e26b4d37af))
+- protect remote saves, survive failing hooks, and halve git calls per command (#10) ([`cf44024`](https://github.com/binbandit/kite/commit/cf4402452e23daf87cb0cc5efbef32c85656455d))
+- **deps:** bump url to 2.5.9 (#12) ([`9fb1d43`](https://github.com/binbandit/kite/commit/9fb1d43eabbbb568204a90ca1b3f019b3470c14a))
+- keep work safe through land, undo and save edge cases, and release by tag (#14) ([`4105515`](https://github.com/binbandit/kite/commit/41055154bbde91aed46d83ebfed9858b51af44e6))
+
+### CI
+
+- install Pullfrog review workflow ([`8977cf2`](https://github.com/binbandit/kite/commit/8977cf22f82ad0df7b056c86092d8641d9dd007f))
+- collapse superseded Pullfrog review summaries (#4) ([`a978372`](https://github.com/binbandit/kite/commit/a978372fbec4738e76d1f88d80863bb962abb4d4))
+
+### Chores
+
+- **deps:** replace unmaintained chrono with jiff (#11) ([`6b332a0`](https://github.com/binbandit/kite/commit/6b332a082bf5c8629d29a4b307e9e2c0072e0f08))
+
 ## 2026.09.25
 
 ### Bug Fixes
