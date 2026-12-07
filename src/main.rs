@@ -24,8 +24,10 @@ use colored::*;
 
 use crate::babysit::{AgentFlags, Harness};
 use crate::git::{Head, Hooks, SAVE_PREFIX};
-use crate::land::{Granularity, land, publish_current_branch, recovery_blocks_commands, undo};
-use crate::pr::{create_pull_request, ship};
+use crate::land::{
+    Granularity, LandOptions, land, publish_current_branch, recovery_blocks_commands, undo,
+};
+use crate::pr::{PrOptions, create_pull_request, ship};
 use crate::ui::{pluralize, say, still, visible};
 
 const WORKFLOW_HELP: &str = "\
@@ -140,20 +142,17 @@ fn run(cli: Cli) -> Result<()> {
             allow_dirty,
             yes,
             commit: c,
-        }) => {
-            let opt = (
-                push,
-                yes,
-                allow_dirty,
-                c.tag,
-                hooks(c.no_verify),
-                c.granularity,
-            );
-            block_on(land(opt))
-        }
+        }) => block_on(land(LandOptions {
+            push,
+            yes,
+            allow_dirty,
+            tag: c.tag,
+            hooks: hooks(c.no_verify),
+            granularity: c.granularity,
+        })),
         Some(Commands::Publish) => publish_current_branch(),
         Some(Commands::Pr { draft, base, yes }) => {
-            block_on(create_pull_request((draft, base, yes)))
+            block_on(create_pull_request(PrOptions { draft, base, yes }))
         }
         Some(Commands::Ship {
             draft,
@@ -166,7 +165,11 @@ fn run(cli: Cli) -> Result<()> {
                 .then(|| Harness::locate(agent.chosen()))
                 .transpose()?;
             let url = block_on(ship(
-                (draft, base, true),
+                PrOptions {
+                    draft,
+                    base,
+                    yes: true,
+                },
                 c.tag,
                 hooks(c.no_verify),
                 c.granularity,
@@ -227,8 +230,8 @@ fn save() -> Result<()> {
     }
     say!(dim "{}", format!("saved {}", pluralize(staged.len(), "file")).dimmed());
     if staged_by_kite {
-        for (path, _, _) in staged.iter().filter(|s| s.2) {
-            let raw = String::from_utf8_lossy(path);
+        for s in staged.iter().filter(|s| s.is_gitlink) {
+            let raw = String::from_utf8_lossy(&s.path);
             let p = visible(&raw);
             say!(warn "`{p}` is a Git repository of its own, so this save holds its commit, not its files. To change that, `kt undo`, then ignore it or `git submodule add` it.");
         }
@@ -596,28 +599,22 @@ mod tests {
     fn cli_parsing_dispatch_and_help() {
         let parse = |s: &str| Cli::parse_from(s.split_whitespace()).command;
         let ok = |s: &str| Cli::try_parse_from(s.split_whitespace()).is_ok();
+        for s in ["kt land --push", "kt land -p"] {
+            assert!(matches!(parse(s), Some(Commands::Land { push: true, .. })));
+        }
         assert!(matches!(
-            parse("kt land --push"),
-            Some(Commands::Land { push: true, .. })
+            parse("kt land -y -t PROJ-1"),
+            Some(Commands::Land { push: false, yes: true, commit, .. })
+                if commit.tag.as_deref() == Some("PROJ-1")
         ));
-        assert!(matches!(
-            parse("kt land -p"),
-            Some(Commands::Land { push: true, .. })
-        ));
-        let Some(Commands::Land {
-            push, yes, commit, ..
-        }) = parse("kt land -y -t PROJ-1")
-        else {
-            panic!()
-        };
-        assert!(!push && yes && commit.tag.as_deref() == Some("PROJ-1"));
         assert!(ok("kt ship --babysit") && ok("kt ship --babysit --claude"));
         assert!(ok("kt ship --babysit --codex") && !ok("kt ship --codex"));
         assert!(!ok("kt ship --babysit --claude --codex"));
-        let Some(Commands::Ship { babysit, agent, .. }) = parse("kt ship --babysit --codex") else {
-            panic!()
-        };
-        assert!(babysit && agent.chosen() == Some(crate::babysit::Agent::Codex));
+        assert!(matches!(
+            parse("kt ship --babysit --codex"),
+            Some(Commands::Ship { babysit: true, agent, .. })
+                if agent.chosen() == Some(crate::babysit::Agent::Codex)
+        ));
         let g = |s: &str| match parse(s) {
             Some(Commands::Land { commit, .. } | Commands::Ship { commit, .. }) => {
                 commit.granularity
@@ -630,9 +627,11 @@ mod tests {
         assert_eq!(g("kt ship"), Granularity::Coarse);
         assert_eq!(g("kt ship -g fine"), Granularity::Fine);
         assert!(!ok("kt land -g tiny"));
-        assert!(matches!(parse("kt push"), Some(Commands::Publish)));
-        assert!(matches!(parse("kt publish"), Some(Commands::Publish)));
-        has(&Cli::command().render_help().to_string(), "[alias: push]");
+        for s in ["kt push", "kt publish"] {
+            assert!(matches!(parse(s), Some(Commands::Publish)));
+        }
+        let help = Cli::command().render_help().to_string();
+        has(&help, "[alias: push]");
         let _l = acquire_cwd_lock();
         let r = init_repo();
         let (head, branch) = (r.head(), r.branch());
@@ -640,22 +639,13 @@ mod tests {
         r.cfg("kite.preland.branch", &branch);
         let run_in = |cmd| r.in_cwd(|| run(Cli { command: cmd }));
         let u = efmt(run_in(Some(Commands::Undo)));
-        has(&u, "cannot be undone safely");
-        has(&u, "refs/kite/land_state");
+        has_all(&u, &["cannot be undone safely", "refs/kite/land_state"]);
         r.write("tracked.txt", "must stay uncommitted\n");
         ehas(run_in(None), "rollback marker is incomplete");
         assert!(r.head() == head && r.status().contains("tracked.txt"));
         let dir = TempDir::new("kite-test-non-repo");
-        let h = dir.in_cwd(|| -> Result<Option<String>> {
-            if !is_inside_git_repository()? {
-                return Ok(Some(Cli::command().render_help().to_string()));
-            }
-            save()?;
-            Ok(None)
-        });
-        let h = h.unwrap().unwrap();
-        has(&h, "Fast quicksaves and inspectable AI-assisted landing");
-        has(&h, "Usage: kt [COMMAND]");
-        has(&h, "Everyday flow:");
+        assert!(!dir.in_cwd(is_inside_git_repository).unwrap());
+        has(&help, "Fast quicksaves and inspectable AI-assisted landing");
+        has_all(&help, &["Usage: kt [COMMAND]", "Everyday flow:"]);
     }
 }

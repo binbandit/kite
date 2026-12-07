@@ -32,13 +32,9 @@ fn kt(repo: impl AsRef<Path>, args: &str) -> Command {
 }
 fn ai_cmd(repo: impl AsRef<Path>, args: &str, url: &str) -> Command {
     let mut c = kt(repo, args);
-    for (k, v) in [
-        ("KITE_OPENAI_URL", url),
-        ("KITE_OPENAI_API_KEY", "local-test-key"),
-        ("KITE_OPENAI_TIMEOUT_SECS", "10"),
-    ] {
-        c.env(k, v);
-    }
+    c.env("KITE_OPENAI_URL", url)
+        .env("KITE_OPENAI_API_KEY", "local-test-key");
+    c.env("KITE_OPENAI_TIMEOUT_SECS", "10");
     c
 }
 fn run(repo: impl AsRef<Path>, args: &str) -> Output {
@@ -65,14 +61,19 @@ fn feed(mut cmd: Command, input: &[u8]) -> Output {
 fn no_ai(repo: impl AsRef<Path>, args: &str) -> Output {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let mut c = ai_cmd(repo, args, &url);
-    c.env("KITE_OPENAI_TIMEOUT_SECS", "1").output().unwrap()
+    ai_cmd(repo, args, &url)
+        .env("KITE_OPENAI_TIMEOUT_SECS", "1")
+        .output()
+        .unwrap()
 }
 fn save(r: &TempDir) {
     r.save("tracked.txt", "saved\n");
 }
 fn pending(r: &TempDir) -> bool {
     r.join(".git/kite-pending-work.json").exists()
+}
+fn has2(s: &str, a: &str, b: &str) {
+    has_all(s, &[a, b]);
 }
 fn send_plan(s: TcpStream, msg: &str) {
     let v = serde_json::json!({"groups": [{"message": msg, "files": ["tracked.txt"]}]});
@@ -513,13 +514,9 @@ fn remote_publish_and_undo_interactions() {
     let (u, d) = (remote.to_str().unwrap(), clone.to_str().unwrap());
     other.git(&["clone", "-q", "--template=", "--branch", "feature", u, d]);
     clone.stage("other.txt", "work from another machine\n");
-    for (k, v) in [
-        ("user.name", "Other"),
-        ("user.email", "other@example.com"),
-        ("commit.gpgsign", "false"),
-    ] {
-        clone.cfg(k, v);
-    }
+    clone.cfg("user.name", "Other");
+    clone.cfg("user.email", "other@example.com");
+    clone.cfg("commit.gpgsign", "false");
     clone.cm("[kite] save 13:00:00");
     clone.push_to("origin", "feature");
     let theirs = remote.rev("feature");
@@ -599,9 +596,10 @@ fn windowed_and_per_save_lands() {
     let (saves, branch) = (timed_saves(&r, &mins), r.sym());
     let (o, reqs) = fake_land(&r, 200, "land --yes --granularity fine");
     assert_ok(&o);
-    has_all(
+    has2(
         &out(&o),
-        &["Plan: 30 saves → 3 commits in 3 windows", "Saves 11-22"],
+        "Plan: 30 saves → 3 commits in 3 windows",
+        "Saves 11-22",
     );
     assert_eq!(reqs, 3);
     let log = r.g(&format!("log --reverse --format=%s {base}..HEAD"));
@@ -631,9 +629,10 @@ fn windowed_and_per_save_lands() {
     for args in ["land -g fine", "land --yes -g per-save"] {
         let (o, _) = fake_land(&r, 401, args);
         assert!(!o.status.success() && !out(&o).contains("commit message"));
-        has_all(
+        has2(
             &err_str(&o),
-            &["AI planning failed for saves", "check the API key"],
+            "AI planning failed for saves",
+            "check the API key",
         );
         assert!(r.head() == saves[2] && r.clean());
     }
@@ -693,23 +692,27 @@ fn dirty_restore_untracking_and_submodules() {
     r.rm("config.txt");
     fs::remove_dir_all(r.join("dir")).unwrap();
     let s = ok(&r, "undo");
-    has_all(
+    has2(
         &s,
-        &[
-            "Restored your uncommitted work and staging",
-            "left `config.txt` as it found it",
-        ],
+        "Restored your uncommitted work and staging",
+        "left `config.txt` as it found it",
     );
     assert!(r.status() == status && r.read("config.txt") == "kept and edited\n");
     assert!(r.read("dir") == "now a file\n" && !pending(&r));
     let (lib, r) = (init_repo(), init_repo());
     lib.ce("feat: second");
-    let (tip, url, allow) = (
-        lib.head(),
-        lib.to_str().unwrap(),
-        "protocol.file.allow=always",
-    );
-    let add_sub = |n| r.git(&["-c", allow, "submodule", "add", "-q", url, n]);
+    let (tip, url) = (lib.head(), lib.to_str().unwrap());
+    let add_sub = |n| {
+        r.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            n,
+        ])
+    };
     add_sub("lib");
     r.join("lib").co("HEAD~1");
     r.g("add lib");
@@ -757,10 +760,7 @@ fn sparse_checkout_lands() {
     r.g("sparse-checkout set --cone kept");
     let o = no_ai(&r, "land --yes");
     assert!(!o.status.success());
-    has_all(
-        &err_str(&o),
-        &["\"left-out/out.txt\"", "--granularity fine"],
-    );
+    has2(&err_str(&o), "\"left-out/out.txt\"", "--granularity fine");
     assert!(r.head() == saved && r.clean());
     let r = init_repo();
     let (saved, status) = save_outside(&r);
@@ -1023,19 +1023,12 @@ fn windowed_hook_rules() {
         (o, log.join("log").exists())
     };
     let r = init_repo();
-    let saves = timed_saves(&r, &[0, 1]);
     r.write(".husky/_/.gitignore", "*\n");
     write_exec(&r, ".husky/_/pre-commit", REJECT_HOOK);
-    r.cfg("core.hooksPath", ".husky/_");
-    let m = FakeModel::start(200);
-    let o = m.land(&r, "land --yes -g fine");
-    assert!(!o.status.success(), "{}", out(&o));
-    has_all(&err_str(&o), &["`.husky/_/pre-commit`", "--no-verify"]);
-    assert_eq!(r.head(), saves[1]);
-    let skipped = m.land(&r, "land --yes -g fine --no-verify");
-    assert_eq!(m.finish(), 1);
+    assert_refused(&r, ".husky/_");
+    let (skipped, reqs) = fake_land(&r, 200, "land --yes -g fine --no-verify");
     assert_ok(&skipped);
-    assert_eq!(r.log1(), "feat: window 1");
+    assert!(reqs == 1 && r.log1() == "feat: window 1");
     let r = init_repo();
     timed_saves(&r, &[-60]);
     write_exec(&r, ".githooks/pre-commit", REJECT_HOOK);
@@ -1071,10 +1064,8 @@ fn windowed_hook_rules() {
     r.cfg("core.hooksPath", ".githooks");
     let (o, ran) = run_logging(&r);
     assert!(!o.status.success() && !ran && r.head() == saves[1]);
-    has_all(
-        &err_str(&o),
-        &["`.githooks/pre-commit`", "not executable", "--no-verify"],
-    );
+    let exp = ["`.githooks/pre-commit`", "not executable", "--no-verify"];
+    has_all(&err_str(&o), &exp);
     let r = init_repo();
     r.write("scratch.txt", "an idea\n");
     save_at(&r, -120, "try an idea");
@@ -1116,10 +1107,7 @@ fn dirty_restore_hook_and_conflict_edge_cases() {
     r.write("tracked.txt", "pending work\n");
     r.write("notes.txt", "untracked work\n");
     let status = r.status();
-    has_all(
-        &land_err(&r, true),
-        &["overwritten by merge", "tracked.txt"],
-    );
+    has2(&land_err(&r, true), "overwritten by merge", "tracked.txt");
     assert!(r.read("notes.txt") == "untracked work\n" && pending(&r));
     r.g("checkout tracked.txt");
     ok(&r, "undo");
@@ -1136,7 +1124,7 @@ fn dirty_restore_hook_and_conflict_edge_cases() {
     let status = make_dirty(&r);
     has(&land_err(&r, true), "\"pending.txt\"");
     assert_eq!(r.status(), "?? pending.txt\n");
-    has_all(&err(&r, ""), &["is still stashed", "kt undo"]);
+    has2(&err(&r, ""), "is still stashed", "kt undo");
     r.rm("pending.txt");
     ok(&r, "undo");
     assert_dirty_intact(&r, &status);
@@ -1145,10 +1133,7 @@ fn dirty_restore_hook_and_conflict_edge_cases() {
     r.write("notes/today.txt", "untracked work\n");
     r.write("other.txt", "unstaged work\n");
     let status = r.status();
-    has_all(
-        &land_err(&r, true),
-        &["\"notes\"", "apply the stash yourself"],
-    );
+    has2(&land_err(&r, true), "\"notes\"", "apply the stash yourself");
     assert_eq!(r.status(), "?? new.txt\n?? notes\n");
     r.rm("notes");
     has(&err(&r, "undo"), "new.txt");
@@ -1206,6 +1191,14 @@ fn dirty_restore_hook_and_conflict_edge_cases() {
 #[cfg(unix)]
 #[test]
 fn dirty_restore_permission_errors() {
+    let locked_land = |r: &TempDir, dir: &str| {
+        let o = land(r, true, || {});
+        chmod(&r.join(dir), 0o755);
+        assert!(!o.status.success());
+        let e = err_str(&o);
+        has(&e, "only part");
+        e
+    };
     let r = init_repo();
     r.commit("config.txt", "committed\n", "chore: add config");
     save(&r);
@@ -1216,10 +1209,7 @@ fn dirty_restore_permission_errors() {
     r.g("rm -q --cached config.txt");
     r.write("config.txt", "local only\n");
     r.write(".gitignore", "config.txt\n");
-    let o = land(&r, true, || {});
-    chmod(&r.join("notes"), 0o755);
-    assert!(!o.status.success());
-    has(&err_str(&o), "only part");
+    locked_land(&r, "notes");
     has(&r.status(), "UU tracked.txt");
     assert!(!r.join("notes/local.txt").exists() && !pending(&r));
     assert_eq!(r.show("stash@{0}^3:notes/local.txt"), "untracked work\n");
@@ -1236,31 +1226,26 @@ fn dirty_restore_permission_errors() {
     r.sh("pre-commit", "chmod 555 locked");
     r.write("other.txt", "pending work\n");
     r.write("locked/held.txt", "pending work\n");
-    let o = land(&r, true, || {});
-    chmod(&r.join("locked"), 0o755);
-    assert!(!o.status.success());
-    has(&err_str(&o), "only part");
-    assert!(
-        r.read("locked/held.txt") == "committed\n"
-            && r.show("stash@{0}:locked/held.txt") == "pending work\n"
+    locked_land(&r, "locked");
+    let (h, s) = (
+        r.read("locked/held.txt"),
+        r.show("stash@{0}:locked/held.txt"),
     );
+    assert!(h == "committed\n" && s == "pending work\n");
     for conflicting in [false, true] {
         let r = locked_repo("locked/old.txt");
-        let rw = if conflicting {
-            format!("{FMT_HOOK}\n")
+        let h = if conflicting {
+            format!("{FMT_HOOK}\nchmod 555 locked")
         } else {
-            String::new()
+            "chmod 555 locked".into()
         };
-        r.sh("pre-commit", &format!("{rw}chmod 555 locked"));
+        r.sh("pre-commit", &h);
         r.rm("locked/old.txt");
         r.write("other.txt", "pending work\n");
         if conflicting {
             r.write("tracked.txt", "pending work\n");
         }
-        let o = land(&r, true, || {});
-        chmod(&r.join("locked"), 0o755);
-        assert!(!o.status.success(), "conflicting: {conflicting}");
-        has_all(&err_str(&o), &["only part", "unable to unlink"]);
+        has(&locked_land(&r, "locked"), "unable to unlink");
         assert!(r.join("locked/old.txt").exists());
     }
 }

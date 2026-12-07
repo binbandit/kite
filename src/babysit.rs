@@ -77,7 +77,13 @@ impl Harness {
         let mut stop = platform::StopSignals::register()?;
         let args = self.0.args(&babysit_prompt(url));
         let s = Duration::from_secs;
-        let watch = (OsString::from("gh"), s(30), s(20), s(5), true);
+        let watch = Watch {
+            gh: OsString::from("gh"),
+            poll: s(30),
+            timeout: s(20),
+            grace: s(5),
+            tty: true,
+        };
         match supervise(&self.1, &args, url, &watch, stop.recv()).await? {
             Ending::AgentExited(status, left) => {
                 let extra = ["", " and closed what it left running"][usize::from(left)];
@@ -95,7 +101,13 @@ impl Harness {
         }
     }
 }
-type Watch = (OsString, Duration, Duration, Duration, bool);
+struct Watch {
+    gh: OsString,
+    poll: Duration,
+    timeout: Duration,
+    grace: Duration,
+    tty: bool,
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Ending {
     AgentExited(ExitStatus, bool),
@@ -116,7 +128,7 @@ async fn supervise(
     watch: &Watch,
     stop: impl Future<Output = ()>,
 ) -> Result<Ending> {
-    let mut session = platform::Session::start(program, args, watch.4)?;
+    let mut session = platform::Session::start(program, args, watch.tty)?;
     let mut ending = {
         let (exited, closed) = (session.wait(), wait_until_closed(url, watch));
         tokio::pin!(exited, closed, stop);
@@ -127,7 +139,7 @@ async fn supervise(
             ending = &mut closed => Ending::PullRequest(ending),
         }
     };
-    let stopped = session.stop(watch.3).await;
+    let stopped = session.stop(watch.grace).await;
     session.restore_terminal(stopped.as_ref().ok().copied());
     let stopped = stopped.context("Could not stop the agent")?;
     if let Ending::AgentExited(_, closed_leftovers) = &mut ending {
@@ -207,11 +219,12 @@ impl PrState {
     }
 }
 async fn wait_until_closed(url: &str, watch: &Watch) -> &'static str {
-    let mut ticks = time::interval_at(Instant::now() + watch.1, watch.1);
+    let mut ticks = time::interval_at(Instant::now() + watch.poll, watch.poll);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        if let Ok(Ok(state)) = time::timeout(watch.2, pull_request_state(&watch.0, url)).await
+        if let Ok(Ok(state)) =
+            time::timeout(watch.timeout, pull_request_state(&watch.gh, url)).await
             && let Some(ending) = state.ending()
         {
             return ending;
@@ -728,13 +741,13 @@ mod tests {
             "dir=$(dirname \"$0\")\necho call >> \"$dir/gh-calls\"\nif [ \"$(wc -l < \"$dir/gh-calls\")\" -le {hanging} ]; then echo $$ >> \"$dir/gh-hung\"; exec sleep 600; fi\nprintf '{{\"state\":\"{state}\"}}\\n'"
         );
         let (ms, sec) = (Duration::from_millis, Duration::from_secs);
-        (
-            sh(d, "gh", &s).into_os_string(),
-            ms(100),
-            sec(3),
-            ms(500),
-            false,
-        )
+        Watch {
+            gh: sh(d, "gh", &s).into_os_string(),
+            poll: ms(100),
+            timeout: sec(3),
+            grace: ms(500),
+            tty: false,
+        }
     }
     #[cfg(unix)]
     fn pids(d: &Path, n: &str) -> Vec<i32> {
@@ -831,7 +844,7 @@ mod tests {
         };
         let e = supervise(&l, &args, URL, &w, stop).await.unwrap();
         assert_eq!(e, Ending::Interrupted);
-        assert!(t0.elapsed() >= w.3 && !running(pids(&f, "agent-pid")[0]));
+        assert!(t0.elapsed() >= w.grace && !running(pids(&f, "agent-pid")[0]));
         let f = TempDir::new("kite-bs");
         let body =
             format!("{trap} server \"$1\" &\nwhile [ ! -s \"$1\" ]; do sleep 0.05; done\nexit 0");

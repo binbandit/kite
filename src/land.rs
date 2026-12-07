@@ -33,7 +33,14 @@ const EMPTY_INITIAL_MESSAGE: &str = "chore: empty initial snapshot";
 
 pub(super) type Tip = (Option<String>, String);
 type LandScope = (KiteBase, usize, ChangedFiles);
-pub(crate) type LandOptions = (bool, bool, bool, Option<String>, Hooks, Granularity);
+pub(crate) struct LandOptions {
+    pub(crate) push: bool,
+    pub(crate) yes: bool,
+    pub(crate) allow_dirty: bool,
+    pub(crate) tag: Option<String>,
+    pub(crate) hooks: Hooks,
+    pub(crate) granularity: Granularity,
+}
 
 enum LandPlan {
     Whole(Vec<CommitGroup>),
@@ -41,7 +48,14 @@ enum LandPlan {
 }
 
 pub(crate) async fn land(opts: LandOptions) -> Result<()> {
-    let (push, yes, allow_dirty, tag, hooks, granularity) = opts;
+    let LandOptions {
+        push,
+        yes,
+        allow_dirty,
+        tag,
+        hooks,
+        granularity,
+    } = opts;
     let Some(status) = land_preflight(push)? else {
         return Ok(());
     };

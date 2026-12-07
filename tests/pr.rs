@@ -297,11 +297,10 @@ fn pr_creation_refresh_defaults_and_ssh_aliases() {
     r.repo
         .push_to(r.remote.to_str().unwrap(), "HEAD~:refs/heads/trunk");
     r.repo.g("fetch -q origin");
-    let sym = format!(
+    r.repo.g(&format!(
         "symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/{}",
         r.base
-    );
-    r.repo.g(&sym);
+    ));
     let mut v: Value = serde_json::from_str(&repository("owner/repo", None)).unwrap();
     v["defaultBranchRef"] = json!({ "name": "trunk" });
     let mut c = r.pr_default("[]", false);
@@ -415,10 +414,8 @@ fn ship_end_to_end_retries_and_failure_guards() {
     assert!(r.repo.clean() && r.repo.log1() == "feat: ship latest edits [PROJ-123]");
     assert!(r.repo.sub(&save).starts_with("[kite] save"));
     assert!(r.repo.tree() == r.repo.tree_of(&save) && r.repo.head() == r.remote.rev("feature"));
-    assert!(
-        r.repo.read(".git/push-count") == "pushed\n"
-            && r.repo.read(".git/commit-count") == "hooked\n"
-    );
+    assert_eq!(r.repo.read(".git/push-count"), "pushed\n");
+    assert_eq!(r.repo.read(".git/commit-count"), "hooked\n");
     let exp = [
         "pr create --head feature",
         "--draft",
@@ -434,21 +431,7 @@ fn ship_end_to_end_retries_and_failure_guards() {
     assert!(r.repo.head() == before && r.remote.rev("feature") == before);
     let c = r.calls();
     assert!(c.contains("pr edit https://example.invalid/pull/1") && !c.contains("pr create"));
-    for (g, reply) in [
-        (
-            "coarse",
-            json!({"groups": [{"message": "feat: all", "files": ["src/invented.rs"]}]}),
-        ),
-        (
-            "per-save",
-            json!({"messages": [{"id": 7, "message": "feat: another save"}]}),
-        ),
-        (
-            "coarse",
-            json!({"groups": [{"message": "[kite] save 12:00:00", "files": ["tracked.txt", "new.txt"]}]}),
-        ),
-        ("per-save", json!({"messages": [{"id": 1, "message": ""}]})),
-    ] {
+    let bad_ship = |g, reply: Value| {
         let r = PrRepo::new();
         r.edit();
         let mut cmd = r.ship_cmd("[]");
@@ -456,6 +439,18 @@ fn ship_end_to_end_retries_and_failure_guards() {
         assert!(!with_ai(cmd, vec![reply; 3]).status.success(), "{g}");
         assert!(r.repo.log1().starts_with("[kite] save"), "{g}");
         r.assert_unpublished();
+    };
+    let g1 = json!({"groups": [{"message": "feat: all", "files": ["src/invented.rs"]}]});
+    let g2 = json!({"groups": [{"message": "[kite] save 12:00:00", "files": ["tracked.txt", "new.txt"]}]});
+    let m1 = json!({"messages": [{"id": 7, "message": "feat: another save"}]});
+    let m2 = json!({"messages": [{"id": 1, "message": ""}]});
+    for (g, v) in [
+        ("coarse", g1),
+        ("per-save", m1),
+        ("coarse", g2),
+        ("per-save", m2),
+    ] {
+        bad_ship(g, v);
     }
     for base in ["missing", "feature"] {
         let r = PrRepo::new();
@@ -566,12 +561,12 @@ fn ship_babysit_agent_lifecycle_and_pty_interrupt() {
     assert_eq!(o.status.code(), Some(1));
     let exp = ["claude failed", "42", "https://example.invalid/pull/1"];
     has_all(&err_str(&o), &exp);
+    use std::io::Read;
+    use std::os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    };
     use std::{
-        io::Read,
-        os::{
-            fd::{FromRawFd, OwnedFd},
-            unix::process::CommandExt,
-        },
         process::Stdio,
         ptr::null_mut as n,
         time::{Duration, Instant},

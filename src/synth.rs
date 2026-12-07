@@ -404,25 +404,19 @@ mod tests {
 
     #[test]
     fn groups_parse_validate_and_normalize() {
-        for (raw, m, f) in [
-            (
-                r#"[{"message":"feat: add parser","files":["src/main.rs"]}]"#,
-                "feat: add parser",
-                "src/main.rs",
-            ),
-            (
-                r#"{"groups":[{"message":"fix: tighten parsing","files":["README.md"]}]}"#,
-                "fix: tighten parsing",
-                "README.md",
-            ),
-            (
-                "Result:\n```json\n[{\"message\":\"chore: update deps\",\"files\":[\"Cargo.toml\"]}]\n```",
-                "chore: update deps",
-                "Cargo.toml",
-            ),
-        ] {
-            assert_eq!(parse_groups(raw).unwrap(), [grp(m, &[f])]);
-        }
+        let pg = |r, m, f| assert_eq!(parse_groups(r).unwrap(), [grp(m, &[f])]);
+        pg(
+            r#"[{"message":"feat: add parser","files":["src/main.rs"]}]"#,
+            "feat: add parser",
+            "src/main.rs",
+        );
+        pg(
+            r#"{"groups":[{"message":"fix: tighten parsing","files":["README.md"]}]}"#,
+            "fix: tighten parsing",
+            "README.md",
+        );
+        let fenced = "Result:\n```json\n[{\"message\":\"chore: update deps\",\"files\":[\"Cargo.toml\"]}]\n```";
+        pg(fenced, "chore: update deps", "Cargo.toml");
         for raw in [
             r#"[{"message":"feat: add parser","hunks":["h1"]}]"#,
             "[]",
@@ -523,28 +517,27 @@ mod tests {
         ehas(res, "Fix: preserve workspace safety");
         validate_new_subjects(["fix(done): match pull requests by number"], &rex).unwrap();
         validate_new_subjects(["docs: refresh usage for kt pr"], &rex).unwrap();
-        for (raw, exp) in [
-            ("[kite] save 09:00:00", "chore: update"),
-            ("  [kite] save 09:00:00  ", "chore: update"),
-            ("   ", "chore: update"),
-            ("[kite]\nsave 09:00:00", "chore: update"),
-            ("[kite]\u{0} save 09:00:00", "chore: update"),
-            ("[kite]\n\nsave 09:00:00", "[kite]\n\nsave 09:00:00"),
-            (
-                "fix: ignore [kite] save prefixes",
-                "fix: ignore [kite] save prefixes",
-            ),
-            (
-                "feat: add thing\n\nWith a body.",
-                "feat: add thing\n\nWith a body.",
-            ),
-            (
-                "feat: add a\u{1b}[2K\r  1. docs: fix typo\r\n\r\n\tBody.",
-                "feat: add a[2K  1. docs: fix typo\n\n\tBody.",
-            ),
+        let san = |r, e| assert_eq!(sanitize_commit_message(r), e);
+        for raw in [
+            "[kite] save 09:00:00",
+            "  [kite] save 09:00:00  ",
+            "   ",
+            "[kite]\nsave 09:00:00",
+            "[kite]\u{0} save 09:00:00",
         ] {
-            assert_eq!(sanitize_commit_message(raw), exp);
+            san(raw, "chore: update");
         }
+        for keep in [
+            "[kite]\n\nsave 09:00:00",
+            "fix: ignore [kite] save prefixes",
+            "feat: add thing\n\nWith a body.",
+        ] {
+            san(keep, keep);
+        }
+        san(
+            "feat: add a\u{1b}[2K\r  1. docs: fix typo\r\n\r\n\tBody.",
+            "feat: add a[2K  1. docs: fix typo\n\n\tBody.",
+        );
     }
 
     #[test]

@@ -75,7 +75,12 @@ pub(super) enum AtomicLandPhase {
     },
 }
 
-pub(super) type UndoTx = (String, CompletedLand, String, String);
+pub(super) struct UndoTx {
+    pub(super) state_oid: String,
+    pub(super) land: CompletedLand,
+    pub(super) owner: String,
+    pub(super) from_head: String,
+}
 
 pub(super) enum PreLandState {
     Atomic(Option<String>, AtomicLandPhase),
@@ -430,7 +435,7 @@ fn undo_last_land(state: PreLandState) -> Result<()> {
             begin_completed_undo(oid, land, &from)?
         }
         S::Atomic(
-            Some(oid),
+            Some(state_oid),
             P::Undoing {
                 land,
                 owner,
@@ -441,16 +446,21 @@ fn undo_last_land(state: PreLandState) -> Result<()> {
                 "An interrupted `kt undo` belongs to another worktree ({owner}). Finish it there instead."
             );
             ensure!(owner == git::current_worktree_key()?, "{other}");
-            (oid, land, owner, from_head)
+            UndoTx {
+                state_oid,
+                land,
+                owner,
+                from_head,
+            }
         }
         _ => bail!("Recover the interrupted land before undoing a completed one"),
     };
     restore_completed_land(&tx)?;
-    let land = &tx.1;
+    let land = &tx.land;
     let m = "The completed land's keepalive ref moved; undo state was preserved";
     check_ref(&land.keepalive_ref, &land.pre_land_sha, m)?;
     let mut rtx = RefTx::new();
-    rtx.phase(P::Empty, Some(&tx.0))?;
+    rtx.phase(P::Empty, Some(&tx.state_oid))?;
     rtx.del(&land.keepalive_ref, &land.pre_land_sha);
     let m = "Kite's rollback ref moved; undo state was preserved";
     rtx.rollback_pre(&land.pre_land_sha, None, m)?;
@@ -573,29 +583,37 @@ pub(super) fn begin_completed_undo(
     }
     let err = "Could not reserve the completed land for undo";
     tx.commit(old_oid.is_none()).context(err)?;
-    Ok((state_oid, land, owner, from_head.into()))
+    Ok(UndoTx {
+        state_oid,
+        land,
+        owner,
+        from_head: from_head.into(),
+    })
 }
 pub(super) fn restore_completed_land(tx: &UndoTx) -> Result<()> {
     let other = "This undo transaction belongs to another worktree";
-    ensure!(tx.2 == git::current_worktree_key()?, "{other}");
-    let (pre, detached) = (tx.1.pre_land_sha.as_str(), tx.1.target == DETACHED_TARGET);
-    let branch_ref = format!("refs/heads/{}", tx.1.target);
-    let (ref_name, label, expected_sym) = if detached {
-        ("HEAD", "Detached HEAD".into(), None)
-    } else {
-        (
+    ensure!(tx.owner == git::current_worktree_key()?, "{other}");
+    let (pre, detached) = (
+        tx.land.pre_land_sha.as_str(),
+        tx.land.target == DETACHED_TARGET,
+    );
+    let branch_ref = format!("refs/heads/{}", tx.land.target);
+    let label = format!("`{}`", tx.land.target);
+    let (ref_name, label, expected_sym) = match detached {
+        true => ("HEAD", "Detached HEAD", None),
+        false => (
             branch_ref.as_str(),
-            format!("`{}`", tx.1.target),
+            label.as_str(),
             Some(branch_ref.as_str()),
-        )
+        ),
     };
     if git::head_symbolic_ref().as_deref() != expected_sym {
-        if detached {
-            bail!(
-                "This detached undo is no longer on a detached HEAD; the current checkout was left untouched"
-            );
-        }
-        bail!("This undo is no longer checked out on {label}; the branch was left untouched");
+        let msg = if detached {
+            "This detached undo is no longer on a detached HEAD; the current checkout was left untouched".into()
+        } else {
+            format!("This undo is no longer checked out on {label}; the branch was left untouched")
+        };
+        bail!("{msg}");
     }
     let miss = if detached {
         "The detached HEAD no longer resolves".into()
@@ -605,17 +623,17 @@ pub(super) fn restore_completed_land(tx: &UndoTx) -> Result<()> {
     let cur = git::check_ref(ref_name).context(miss)?;
     if cur != pre {
         let mv1 = format!("{label} moved after undo began; its newer value was left untouched");
-        ensure!(cur == tx.3, "{mv1}");
+        ensure!(cur == tx.from_head, "{mv1}");
         let cmd = ["update-ref", "update-ref --no-deref"][usize::from(detached)];
         let mv2 = if detached {
             "Detached HEAD moved during undo and was left untouched".into()
         } else {
             format!("{label} moved during undo and its newer value was left untouched")
         };
-        git::ok(cmd, &[ref_name, pre, &tx.3]).context(mv2)?;
+        git::ok(cmd, &[ref_name, pre, &tx.from_head]).context(mv2)?;
     }
     let m = "Could not restore the saved tree without overwriting local changes. Save them outside this worktree or stash them, then rerun `kt undo`";
-    git::ok("read-tree -m -u", &[&tx.3, pre]).context(m)
+    git::ok("read-tree -m -u", &[&tx.from_head, pre]).context(m)
 }
 pub(crate) fn recovery_blocks_commands() -> Result<bool> {
     let state = pre_land_state();

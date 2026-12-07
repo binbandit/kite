@@ -69,7 +69,7 @@ pub(super) async fn plan_history(
     let (mut from, mut windows) = (base.tree_ish()?, Vec::with_capacity(ranges.len()));
     for range in ranges {
         spinner.set_message(format!("Reading {}", name_saves(&range)));
-        let save = saves[range.end - 1].0.clone();
+        let save = saves[range.end - 1].commit.clone();
         let (paths, diff) = git::changes_between(&from, &save)?;
         windows.push((range, save.clone(), ChangedFiles::new(paths, diff)));
         from = save;
@@ -144,16 +144,16 @@ pub(super) async fn plan_history(
 fn split_into_windows(saves: &[Save]) -> Vec<Range<usize>> {
     let (mut windows, mut start, mut lines, mut files) = (Vec::new(), 0, 0, 0);
     for (i, s) in saves.iter().enumerate() {
-        let split = s.1 - saves[i.saturating_sub(1)].1 >= WINDOW_GAP_SECS
+        let split = s.time - saves[i.saturating_sub(1)].time >= WINDOW_GAP_SECS
             || i - start >= MAX_WINDOW_SAVES
-            || lines + s.3 > MAX_WINDOW_LINES
-            || files + s.2 > MAX_WINDOW_FILES;
+            || lines + s.lines > MAX_WINDOW_LINES
+            || files + s.files > MAX_WINDOW_FILES;
         if i > start && split {
             windows.push(start..i);
             (start, lines, files) = (i, 0, 0);
         }
-        lines += s.3;
-        files += s.2;
+        lines += s.lines;
+        files += s.files;
     }
     if start < saves.len() {
         windows.push(start..saves.len());
@@ -242,7 +242,7 @@ pub(super) fn render_history_plan(plan: &HistoryPlan) -> String {
     out
 }
 fn describe_times(saves: &[Save]) -> String {
-    let local = |s: &Save| Timestamp::from_second(s.1).ok().map(clock::local);
+    let local = |s: &Save| Timestamp::from_second(s.time).ok().map(clock::local);
     let (Some(a), Some(b)) = (saves.first().and_then(local), saves.last().and_then(local)) else {
         return String::new();
     };
@@ -506,7 +506,12 @@ mod tests {
 
     #[test]
     fn windows_batching_ranges_and_rendering() {
-        let sv = |t, l, f| (format!("{t:040x}"), t, f, l);
+        let sv = |time, lines, files| Save {
+            commit: format!("{time:040x}"),
+            time,
+            files,
+            lines,
+        };
         let sz = |f, b| {
             let ps = (0..f).map(|i| format!("f{i}")).collect();
             (0..1, String::new(), ChangedFiles::new(ps, "x".repeat(b)))

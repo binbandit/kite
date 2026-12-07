@@ -51,22 +51,23 @@ fn grp(msg: &str, files: &[&str]) -> CommitGroup {
 fn heal_interrupted_land() -> bool {
     current_worktree_key().is_ok_and(|o| pre_land_state().recovery_owner() == Some(o.as_str()))
 }
+fn install_marker(pre: &str, tgt: &str, tx_ref: &str) -> Result<(String, LandingLand)> {
+    let (owner, old_pre) = (current_worktree_key()?, check_ref(PRE_LAND_REF));
+    install_in_progress_marker(
+        pre_land_state(),
+        old_pre.as_deref(),
+        pre,
+        tgt,
+        &owner,
+        tx_ref,
+    )
+}
 fn leave_interrupted(r: impl AsRef<Path>, base: &KiteBase) -> LandingLand {
     r.as_ref().in_cwd(|| {
         let tgt = head_position().unwrap().land_key();
-        let owner = current_worktree_key().unwrap();
         let pre = crate::git::trim("rev-parse HEAD", &[]).unwrap();
         let tx_ref = unique_kite_ref(TRANSACTION_REF_PREFIX);
-        let old_pre = check_ref(PRE_LAND_REF);
-        let (_, tx) = install_in_progress_marker(
-            pre_land_state(),
-            old_pre.as_deref(),
-            &pre,
-            &tgt,
-            &owner,
-            &tx_ref,
-        )
-        .unwrap();
+        let (_, tx) = install_marker(&pre, &tgt, &tx_ref).unwrap();
         prepare_landing_head(base, &pre, &tx_ref).unwrap();
         crate::git::ok("add tracked.txt", &[]).unwrap();
         crate::git::ok("commit -qm", &["feat: half a landing"]).unwrap();
@@ -303,9 +304,8 @@ fn staging_groups_deletions_renames_modes_and_special_paths() {
         ("feat: update code", &["code.txt"]),
     ];
     land_g(&r, &gs).unwrap();
-    assert!(
-        r.show("HEAD^:docs.txt") == "formatted docs.txt\n" && r.show("HEAD^:code.txt") == "alpha\n"
-    );
+    let (d, c) = (r.show("HEAD^:docs.txt"), r.show("HEAD^:code.txt"));
+    assert!(d == "formatted docs.txt\n" && c == "alpha\n");
     assert!(r.show("HEAD:code.txt") == "formatted code.txt\n" && r.clean());
     let r = init_repo();
     r.commit("entry", "old file\n", "feat: entry");
@@ -744,18 +744,8 @@ fn interrupted_lands_worktree_ownership_and_finalization_races() {
     r.g("checkout -q --detach");
     let pre = r.head();
     let tx = r.in_cwd(|| {
-        let owner = current_worktree_key().unwrap();
         let tx_ref = unique_kite_ref(TRANSACTION_REF_PREFIX);
-        let old_pre = check_ref(PRE_LAND_REF);
-        let (_, tx) = install_in_progress_marker(
-            pre_land_state(),
-            old_pre.as_deref(),
-            &pre,
-            DETACHED_TARGET,
-            &owner,
-            &tx_ref,
-        )
-        .unwrap();
+        let (_, tx) = install_marker(&pre, DETACHED_TARGET, &tx_ref).unwrap();
         prepare_landing_head(&KiteBase::Root, &pre, &tx_ref).unwrap();
         tx
     });
@@ -810,11 +800,7 @@ fn marker_failures_rollbacks_and_version_errors() {
     let saves = r.head();
     let col = unique_kite_ref(TRANSACTION_REF_PREFIX);
     r.uref(&col, &saves);
-    let res = r.in_cwd(|| {
-        let (k, w) = (head_position()?.land_key(), current_worktree_key()?);
-        let old_pre = check_ref(PRE_LAND_REF);
-        install_in_progress_marker(pre_land_state(), old_pre.as_deref(), &saves, &k, &w, &col)
-    });
+    let res = r.in_cwd(|| install_marker(&saves, &head_position()?.land_key(), &col));
     assert_eq!(r.rev(&col), saves);
     r.git(&["update-ref", "-d", &col, &saves]);
     ehas(res, "Could not install rollback state");
@@ -883,17 +869,7 @@ fn windowed_land_histories_root_and_abandoned_cleanup() {
     let folder = r.in_cwd(|| {
         let tx_ref = unique_kite_ref(TRANSACTION_REF_PREFIX);
         let tgt = head_position().unwrap().land_key();
-        let wt = current_worktree_key().unwrap();
-        let old_pre = check_ref(PRE_LAND_REF);
-        install_in_progress_marker(
-            pre_land_state(),
-            old_pre.as_deref(),
-            &tip,
-            &tgt,
-            &wt,
-            &tx_ref,
-        )
-        .unwrap();
+        install_marker(&tip, &tgt, &tx_ref).unwrap();
         let folder =
             std::env::temp_dir().join(tx_ref.replace(TRANSACTION_REF_PREFIX, "kite-land-"));
         let co = folder.join("checkout");

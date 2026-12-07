@@ -75,7 +75,7 @@ pub(crate) async fn complete(request: &Request) -> Result<String> {
     let eff = first_env(&["KITE_OPENAI_REASONING_EFFORT"]).unwrap_or_else(|| "low".into());
     let mut effort = Some(eff);
     loop {
-        let body = request_body(&cfg.1, request, native_schema, effort.as_deref());
+        let body = request_body(&cfg.model, request, native_schema, effort.as_deref());
         match send_responses(client, &cfg, body).await {
             Err(e) if e.2 == Some(OptionalField::Format) && native_schema => native_schema = false,
             Err(e) if e.2 == Some(OptionalField::Reasoning) && effort.is_some() => effort = None,
@@ -141,19 +141,24 @@ fn prompt_schema_body(model: &str, req: &Request) -> Value {
     );
     json!({ "model": model, "instructions": inst, "input": req.user })
 }
-type OpenAiConfig = (String, String, String, Duration);
+struct OpenAiConfig {
+    url: String,
+    model: String,
+    api_key: String,
+    timeout: Duration,
+}
 async fn send_responses(
     client: &reqwest::Client,
     cfg: &OpenAiConfig,
     body: Value,
 ) -> std::result::Result<String, AiError> {
-    let ep = endpoint_name(&cfg.0);
+    let ep = endpoint_name(&cfg.url);
     let mut req = client
-        .post(&cfg.0)
-        .timeout(cfg.3)
-        .bearer_auth(&cfg.2)
+        .post(&cfg.url)
+        .timeout(cfg.timeout)
+        .bearer_auth(&cfg.api_key)
         .json(&body);
-    if url_uses_portkey(&cfg.0)
+    if url_uses_portkey(&cfg.url)
         && let Some(key) = first_env(&["PORTKEY_API_KEY"])
     {
         req = req.header("x-portkey-api-key", key);
@@ -271,7 +276,12 @@ fn config_from_env() -> Result<OpenAiConfig> {
     let no_key = "No OpenAI API key found in KITE_OPENAI_API_KEY, OPENAI_API_KEY, KITE_API_KEY, or OPENAI_KEY. AI_GATEWAY_API_KEY is only used together with a base URL other than OpenAI's, such as KITE_OPENAI_URL";
     let api_key = first_env(api_key_names(&responses_url)).context(no_key)?;
     let timeout = Duration::from_secs(env_positive("KITE_OPENAI_TIMEOUT_SECS", 120, "timeout")?);
-    Ok((responses_url, model, api_key, timeout))
+    Ok(OpenAiConfig {
+        url: responses_url,
+        model,
+        api_key,
+        timeout,
+    })
 }
 fn api_key_names(responses_url: &str) -> &'static [&'static str] {
     const NAMES: &[&str] = &[
@@ -413,12 +423,12 @@ mod tests {
     use reqwest::StatusCode;
 
     fn send_to(url: &str) -> std::result::Result<String, AiError> {
-        let cfg = (
-            url.into(),
-            "test-model".into(),
-            "test-key".into(),
-            Duration::from_secs(5),
-        );
+        let cfg = OpenAiConfig {
+            url: url.into(),
+            model: "test-model".into(),
+            api_key: "test-key".into(),
+            timeout: Duration::from_secs(5),
+        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -478,20 +488,12 @@ mod tests {
         let b3 = "```json\n{\"title\":\"fix: handle \\\"}\\\" & 12\\\"\",\"body\":\"ok\"}\n```";
         let e3 = r#"{"title":"fix: handle \"}\" & 12\"","body":"ok"}"#;
         assert_eq!(extract_json_block(b3, '{', '}').unwrap(), e3);
-        for (a, b) in [
-            (
-                "https://api.openai.com/v1/responses",
-                "https://api.openai.com/v1",
-            ),
-            (
-                "https://proxy.dev/v1/chat/completions",
-                "https://proxy.dev/v1",
-            ),
-            ("https://api.openai.com/v1/", "https://api.openai.com/v1"),
-            ("https://proxy.dev", "https://proxy.dev/v1"),
-        ] {
-            assert_eq!(normalize_openai_base_url(a), b);
-        }
+        let (oa, pr) = ("https://api.openai.com/v1", "https://proxy.dev/v1");
+        let n = |a, b| assert_eq!(normalize_openai_base_url(a), b);
+        n("https://api.openai.com/v1/responses", oa);
+        n("https://proxy.dev/v1/chat/completions", pr);
+        n("https://api.openai.com/v1/", oa);
+        n("https://proxy.dev", pr);
         assert!(parse_positive("120").unwrap() == 120 && parse_positive(" 45 ").unwrap() == 45);
         ehas(parse_positive("0"), "greater than zero");
         ehas(parse_positive("slow"), "invalid digit");

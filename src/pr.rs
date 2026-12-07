@@ -17,7 +17,7 @@ use crate::{
     ai::{self, extract_json_block, without_control_characters},
     diff::{MAX_DIFF_BYTES, render_diff},
     git::{self, Hooks},
-    land::{Granularity, land, publish_current_branch},
+    land::{Granularity, LandOptions, land, publish_current_branch},
     ui::{Spinner, confirm, pluralize, print_ai_unavailable, say, say_raw, visible},
 };
 
@@ -50,7 +50,11 @@ Defaults:
 Refresh behavior:
 When current_pull_request is present, preserve its structure and human-written notes, including existing verification notes, and revise only what the supplied changes make stale or incomplete. Do not present historical verification as a new run. If nothing needs updating, return its title and body verbatim.";
 
-pub(crate) type PrOptions = (bool, Option<String>, bool); // draft, base, yes
+pub(crate) struct PrOptions {
+    pub(crate) draft: bool,
+    pub(crate) base: Option<String>,
+    pub(crate) yes: bool,
+}
 
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 struct PrDraft {
@@ -79,7 +83,7 @@ struct GhRepo {
     default_branch_ref: Option<Named>,
 }
 #[derive(Deserialize)]
-struct GhPr {
+struct ExistingPr {
     url: String,
     title: String,
     body: String,
@@ -90,12 +94,29 @@ struct GhPr {
     #[serde(rename = "headRepositoryOwner")]
     head_owner: Option<Login>,
 }
-
-type S = String;
-type ExistingPr = (S, S, S, S); // url, title, body, base
-type Guidance = (S, S); // label, content
-type PrContext = (S, S, Vec<S>, S, Option<Guidance>, Vec<Guidance>);
-type PreparedPr = (S, S, S, S, S, S, S, Option<ExistingPr>);
+#[derive(Debug, PartialEq, Eq)]
+struct Guidance {
+    label: String,
+    content: String,
+}
+struct PrContext {
+    branch: String,
+    base: String,
+    commits: Vec<String>,
+    diff: String,
+    template: Option<Guidance>,
+    skills: Vec<Guidance>,
+}
+struct PreparedPr {
+    branch: String,
+    head: String,
+    base: String,
+    remote: String,
+    target_url: String,
+    dest: String,
+    head_ref: String,
+    existing: Option<ExistingPr>,
+}
 
 pub(crate) async fn create_pull_request(options: PrOptions) -> Result<()> {
     create_prepared_pull_request(prepare_pull_request(&options)?, options).await?;
@@ -109,10 +130,18 @@ pub(crate) async fn ship(
 ) -> Result<String> {
     let mut prepared = prepare_pull_request(&options)?;
     crate::save()?;
-    land((false, true, false, tag, hooks, granularity)).await?;
+    land(LandOptions {
+        push: false,
+        yes: true,
+        allow_dirty: false,
+        tag,
+        hooks,
+        granularity,
+    })
+    .await?;
     let msg = "The branch changed while shipping. Run `kt ship` again from the intended branch.";
-    ensure!(git::branch_to_publish()? == prepared.0, "{msg}");
-    prepared.1 = git::check_ref("HEAD").context("Could not resolve landed HEAD")?;
+    ensure!(git::branch_to_publish()? == prepared.branch, "{msg}");
+    prepared.head = git::check_ref("HEAD").context("Could not resolve landed HEAD")?;
     let url = create_prepared_pull_request(prepared, options).await?;
     url.context("No pull request was created")
 }
@@ -160,17 +189,17 @@ fn prepare_pull_request(options: &PrOptions) -> Result<PreparedPr> {
         head_ref = format!("{owner}:{branch}");
     }
     let existing = open_pr(&target_url, &branch, &origin.name_with_owner)?;
-    if let (Some(req), Some(ex)) = (&options.1, &existing)
-        && req != &ex.3
+    if let (Some(req), Some(ex)) = (&options.base, &existing)
+        && req != &ex.base
     {
-        let cur = &ex.3;
+        let cur = &ex.base;
         bail!(
             "The existing pull request targets `{cur}`. Change its base in GitHub before refreshing it with `--base {req}`."
         );
     }
-    let base = match (&options.1, &existing, &target_repo.default_branch_ref) {
+    let base = match (&options.base, &existing, &target_repo.default_branch_ref) {
         (Some(b), _, _) => b.clone(),
-        (None, Some(ex), _) => ex.3.clone(),
+        (None, Some(ex), _) => ex.base.clone(),
         (None, None, Some(d)) => d.name.clone(),
         (None, None, None) => git::get_default_branch(Some(&remote))?,
     };
@@ -189,24 +218,40 @@ fn prepare_pull_request(options: &PrOptions) -> Result<PreparedPr> {
     if is_fork {
         dest = format!("{}:{base}", target_repo.name_with_owner);
     }
-    Ok((
-        branch, head, base, remote, target_url, dest, head_ref, existing,
-    ))
+    Ok(PreparedPr {
+        branch,
+        head,
+        base,
+        remote,
+        target_url,
+        dest,
+        head_ref,
+        existing,
+    })
 }
 async fn create_prepared_pull_request(p: PreparedPr, options: PrOptions) -> Result<Option<String>> {
-    let (branch, head, base, remote, url, dest, head_ref, existing) = p;
+    let PreparedPr {
+        branch,
+        head,
+        base,
+        remote,
+        target_url: url,
+        dest,
+        head_ref,
+        existing,
+    } = p;
     let ctx = collect_pr_context(branch, base, &remote, &head)?;
-    say!(info "{} {} {}", ctx.0.bold(), "→".dimmed(), dest.bold());
+    say!(info "{} {} {}", ctx.branch.bold(), "→".dimmed(), dest.bold());
     if let Some(ex) = &existing {
-        say!(info "Already open: {}", ex.0);
+        say!(info "Already open: {}", ex.url);
     }
-    ensure_branch_unchanged(&ctx.0, &head)?;
+    ensure_branch_unchanged(&ctx.branch, &head)?;
     publish_current_branch()?;
-    if let Some(t) = &ctx.4 {
-        say!(info "Template {}", visible(&t.0).dimmed());
+    if let Some(t) = &ctx.template {
+        say!(info "Template {}", visible(&t.label).dimmed());
     }
-    if !ctx.5.is_empty() {
-        let names: Vec<_> = ctx.5.iter().map(|s| s.0.as_str()).collect();
+    if !ctx.skills.is_empty() {
+        let names: Vec<_> = ctx.skills.iter().map(|s| s.label.as_str()).collect();
         say!(info "Skills {}", visible(&names.join(", ")).dimmed());
     }
     let spinner = Spinner::start("Drafting pull request");
@@ -220,21 +265,21 @@ async fn create_prepared_pull_request(p: PreparedPr, options: PrOptions) -> Resu
         .collect();
     let drafted = draft_with_ai(&ctx, &titles, existing.as_ref()).await;
     spinner.stop();
-    ensure_branch_unchanged(&ctx.0, &head)?;
+    ensure_branch_unchanged(&ctx.branch, &head)?;
     let draft = match drafted {
         Ok(d) => d,
         Err(err) => {
             print_ai_unavailable(&err);
             if let Some(ex) = existing {
                 say!(note "Leaving the pull request as is");
-                return Ok(Some(ex.0));
+                return Ok(Some(ex.url));
             }
             fallback_draft(&ctx)
         }
     };
     if let Some(ex) = existing.as_ref().filter(|pr| drafts_match(&draft, pr)) {
         say!(ok "Pull request already reflects the branch");
-        return Ok(Some(ex.0.clone()));
+        return Ok(Some(ex.url.clone()));
     }
     say!(info "Draft:");
     let rule = "─".repeat(40).dimmed();
@@ -244,29 +289,32 @@ async fn create_prepared_pull_request(p: PreparedPr, options: PrOptions) -> Resu
     }
     say!("");
     let q = ["Create pull request?", "Update the pull request?"][usize::from(existing.is_some())];
-    if !options.2 && !confirm(q)? {
+    if !options.yes && !confirm(q)? {
         say!(err "Aborted - no pull request changes made");
         return Ok(None);
     }
-    ensure_branch_unchanged(&ctx.0, &head)?;
+    ensure_branch_unchanged(&ctx.branch, &head)?;
     let (t, b) = (&draft.title, &draft.body);
     match existing {
         Some(ex) => {
-            let raw = gh("pr view", &[&ex.0, "--repo", &url, "--json", "title,body"])?;
+            let raw = gh(
+                "pr view",
+                &[&ex.url, "--repo", &url, "--json", "title,body"],
+            )?;
             let read_err = "Could not read the pull request from GitHub CLI";
             let cur: PrDraft = serde_json::from_str(&raw).context(read_err)?;
             let edited = "The pull request was edited on GitHub after Kite read it. Run `kt pr` again to refresh from its current text.";
-            ensure!(cur.title == ex.1 && cur.body == ex.2, "{edited}");
-            let args = [&*ex.0, "--repo", &url, "--title", t, "--body", b];
+            ensure!(cur.title == ex.title && cur.body == ex.body, "{edited}");
+            let args = [&*ex.url, "--repo", &url, "--title", t, "--body", b];
             gh("pr edit", &args)?;
-            say!(ok "Updated {}", ex.0);
-            Ok(Some(ex.0))
+            say!(ok "Updated {}", ex.url);
+            Ok(Some(ex.url))
         }
         None => {
             let mut args = vec![
-                "--head", &head_ref, "--title", t, "--body", b, "--base", &ctx.1, "--repo", &url,
+                "--head", &head_ref, "--title", t, "--body", b, "--base", &ctx.base, "--repo", &url,
             ];
-            args.extend(options.0.then_some("--draft"));
+            args.extend(options.draft.then_some("--draft"));
             let created = gh("pr create", &args)?.trim().to_string();
             say!(ok "{created}");
             Ok(Some(created))
@@ -280,7 +328,7 @@ fn ensure_branch_unchanged(branch: &str, head: &str) -> Result<()> {
     Ok(())
 }
 fn drafts_match(d: &PrDraft, ex: &ExistingPr) -> bool {
-    norm_ws(&d.title) == norm_ws(&ex.1) && norm_ws(&d.body) == norm_ws(&ex.2)
+    norm_ws(&d.title) == norm_ws(&ex.title) && norm_ws(&d.body) == norm_ws(&ex.body)
 }
 fn norm_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -337,14 +385,13 @@ fn open_pr(repository: &str, branch: &str, origin_nwo: &str) -> Result<Option<Ex
     let err = "Could not read open pull requests from GitHub CLI";
     let cmd = "pr list --state open --limit 1000 --json url,title,body,baseRefName,headRepository,headRepositoryOwner";
     let raw = gh(cmd, &["--head", branch, "--repo", repository])?;
-    let list: Vec<GhPr> = serde_json::from_str(&raw).context(err)?;
+    let list: Vec<ExistingPr> = serde_json::from_str(&raw).context(err)?;
     let mut prs: Vec<_> = list
         .into_iter()
         .filter(|pr| {
             matches!((&pr.head_owner, &pr.head_repo), (Some(o), Some(r))
                 if format!("{}/{}", o.login, r.name).eq_ignore_ascii_case(origin_nwo))
         })
-        .map(|pr| (pr.url, pr.title, pr.body, pr.base))
         .collect();
     let multi = format!(
         "Multiple open pull requests use branch `{branch}`. Refresh the intended pull request in GitHub."
@@ -377,8 +424,15 @@ fn collect_pr_context(branch: String, base: String, remote: &str, head: &str) ->
     let diff_cmd = "diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/";
     let diff = git::run(diff_cmd, &[&format!("{base_ref}...{head}")])?;
     let root = git::repo_root()?;
-    let (tmpl, skills) = (find_pr_template(&root), find_pr_skills(&root));
-    Ok((branch, base, commits, diff, tmpl, skills))
+    let (template, skills) = (find_pr_template(&root), find_pr_skills(&root));
+    Ok(PrContext {
+        branch,
+        base,
+        commits,
+        diff,
+        template,
+        skills,
+    })
 }
 async fn draft_with_ai(
     ctx: &PrContext,
@@ -395,22 +449,23 @@ async fn draft_with_ai(
         schema_name: "pull_request".into(),
         schema,
     };
-    let validate = |d: &PrDraft| validate_draft_against_template(d, ctx.4.as_ref(), existing);
+    let validate =
+        |d: &PrDraft| validate_draft_against_template(d, ctx.template.as_ref(), existing);
     let fix = "Return a corrected title and body, using only the supplied evidence and filling or removing empty template sections.";
     let draft = ai::complete_validated(req, 2, parse_draft, validate, fix).await?;
     validate(&draft)?;
     Ok(draft)
 }
 fn build_pr_input(ctx: &PrContext, titles: &[String], existing: Option<&ExistingPr>) -> String {
-    let g = |(s, c): &Guidance| json!({ "source": s, "content": c });
-    let skills: Vec<_> = ctx.5.iter().map(g).collect();
-    let cur = existing.map(|pr| json!({ "title": pr.1, "body": pr.2 }));
-    let tmpl = ctx.4.as_ref().map(g);
+    let g = |g: &Guidance| json!({ "source": g.label, "content": g.content });
+    let skills: Vec<_> = ctx.skills.iter().map(g).collect();
+    let cur = existing.map(|pr| json!({ "title": pr.title, "body": pr.body }));
+    let tmpl = ctx.template.as_ref().map(g);
     json!({
-        "branch": ctx.0, "base_branch": ctx.1, "current_pull_request": cur,
+        "branch": ctx.branch, "base_branch": ctx.base, "current_pull_request": cur,
         "writing_guidance_in_priority_order": skills, "template": tmpl,
-        "recent_pr_titles": titles, "commit_subjects": ctx.2,
-        "diff": render_diff(&ctx.3, MAX_DIFF_BYTES), "diff_truncated": ctx.3.len() > MAX_DIFF_BYTES,
+        "recent_pr_titles": titles, "commit_subjects": ctx.commits,
+        "diff": render_diff(&ctx.diff, MAX_DIFF_BYTES), "diff_truncated": ctx.diff.len() > MAX_DIFF_BYTES,
     })
     .to_string()
 }
@@ -436,7 +491,7 @@ fn validate_draft_against_template(
     existing: Option<&ExistingPr>,
 ) -> Result<()> {
     let keep = template.filter(|_| !existing.is_some_and(|pr| drafts_match(draft, pr)));
-    let Some((_, content)) = keep else {
+    let Some(Guidance { content, .. }) = keep else {
         return Ok(());
     };
     let (body, raw) = (norm_ws(&draft.body), norm_ws(content));
@@ -457,12 +512,12 @@ fn validate_draft_against_template(
     Ok(())
 }
 fn fallback_draft(ctx: &PrContext) -> PrDraft {
-    let title = match ctx.2.as_slice() {
+    let title = match ctx.commits.as_slice() {
         [only] => only.clone(),
-        _ => humanize_branch(&ctx.0),
+        _ => humanize_branch(&ctx.branch),
     };
     let mut body = "## Summary\n\n".to_string();
-    for s in &ctx.2 {
+    for s in &ctx.commits {
         let _ = writeln!(body, "- {s}");
     }
     PrDraft { title, body }
@@ -499,8 +554,9 @@ fn entries_ci<'a>(dir: &Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 
 }
 fn find_pr_template(root: &Path) -> Option<Guidance> {
     let read = |p: &Path| {
-        let rel = p.strip_prefix(root).unwrap_or(p).display().to_string();
-        Some((rel, read_bounded(p, Some(root), MAX_TEMPLATE_BYTES)?))
+        let label = p.strip_prefix(root).unwrap_or(p).display().to_string();
+        let content = read_bounded(p, Some(root), MAX_TEMPLATE_BYTES)?;
+        Some(Guidance { label, content })
     };
     for dir in [root.to_path_buf(), root.join(".github"), root.join("docs")] {
         if let Some(t) = entries_ci(&dir, "pull_request_template.md").find_map(|p| read(&p)) {
@@ -551,7 +607,8 @@ fn find_pr_skills_in(
             if seen.insert(name.to_ascii_lowercase())
                 && let Some(rank) = pr_writing_sign(name, &content)
             {
-                found.push((rank, (format!("{scope}: {name}"), content)));
+                let label = format!("{scope}: {name}");
+                found.push((rank, Guidance { label, content }));
             }
         }
         found.sort_by_key(|(rank, _)| *rank);
@@ -674,24 +731,25 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
-    fn ctx(t: Option<Guidance>, cs: &[&str]) -> PrContext {
-        let diff = "diff --git a/src/api.rs b/src/api.rs".into();
-        (
-            "feat/add-webhooks".into(),
-            "main".into(),
-            sv(cs),
-            diff,
-            t,
-            vec![],
-        )
+    fn ctx(template: Option<Guidance>, cs: &[&str]) -> PrContext {
+        PrContext {
+            branch: "feat/add-webhooks".into(),
+            base: "main".into(),
+            commits: sv(cs),
+            diff: "diff --git a/src/api.rs b/src/api.rs".into(),
+            template,
+            skills: vec![],
+        }
     }
     fn ex(t: &str, b: &str) -> ExistingPr {
-        (
-            "https://example.com/pull/1".into(),
-            t.into(),
-            b.into(),
-            "main".into(),
-        )
+        ExistingPr {
+            url: "https://example.com/pull/1".into(),
+            title: t.into(),
+            body: b.into(),
+            base: "main".into(),
+            head_repo: None,
+            head_owner: None,
+        }
     }
     fn dr(t: &str, b: &str) -> PrDraft {
         PrDraft {
@@ -700,7 +758,10 @@ mod tests {
         }
     }
     fn tmpl(c: &str) -> Guidance {
-        (".github/pull_request_template.md".into(), c.into())
+        Guidance {
+            label: ".github/pull_request_template.md".into(),
+            content: c.into(),
+        }
     }
     fn pr_json(c: &PrContext, recent: &[String], cur: Option<&ExistingPr>) -> Value {
         serde_json::from_str(&build_pr_input(c, recent, cur)).unwrap()
@@ -733,31 +794,23 @@ mod tests {
         ehas(blank, "title or body");
         let d = p(r#"{"title":"feat: add\u0007 pr","body":"a\u001b[2K\rb\u0000\r\nc\td"}"#);
         assert!(d.title == "feat: add pr" && d.body == "a[2Kb\nc\td");
-        for u in [
-            "git@github-work:owner/repo.git",
-            "github-work:owner/repo.git",
-            "ssh://git@github-work/owner/repo.git",
-            "ssh://github-work:2222/owner/repo.git",
-            "git+ssh://git@github-work/owner/repo.git",
-            "ssh+git://github-work/owner/repo.git",
-        ] {
-            let exp = Some(("github-work", "owner/repo.git"));
-            assert_eq!(split_ssh_remote(u), exp, "{u}");
+        let ok_ssh = "git@github-work:owner/repo.git github-work:owner/repo.git ssh://git@github-work/owner/repo.git ssh://github-work:2222/owner/repo.git git+ssh://git@github-work/owner/repo.git ssh+git://github-work/owner/repo.git";
+        for u in ok_ssh.split(' ') {
+            assert_eq!(
+                split_ssh_remote(u),
+                Some(("github-work", "owner/repo.git")),
+                "{u}"
+            );
         }
-        for u in [
-            "https://github.com/owner/repo.git",
-            "/srv/git/with:colon/repo.git",
-            "../repo.git",
-            r"C:\repos\repo.git",
-            "ssh://[::1]:2222/owner/repo.git",
-        ] {
+        let no_ssh = r"https://github.com/owner/repo.git /srv/git/with:colon/repo.git ../repo.git C:\repos\repo.git ssh://[::1]:2222/owner/repo.git";
+        for u in no_ssh.split(' ') {
             assert_eq!(split_ssh_remote(u), None, "{u}");
         }
         let val = validate_draft_against_template;
         let s =
             "## Summary\n<!-- Describe the change. -->\n\n## Testing\n<!-- List verification. -->";
         let t = tmpl(s);
-        assert!(val(&dr("feat: add webhooks", &t.1), Some(&t), None).is_err());
+        assert!(val(&dr("feat: add webhooks", &t.content), Some(&t), None).is_err());
         let bare = dr("feat: add webhooks", "## Summary\n\n## Testing");
         assert!(val(&bare, Some(&t), None).is_err());
         let s = "By submitting, I agree to the contributor terms.\n\n## Summary\n<!-- Describe the change. -->\n<!-- codecov: keep -->";
@@ -765,8 +818,8 @@ mod tests {
         let ok_b = "By submitting, I agree to the contributor terms.\n\n## Summary\n\nAdds signed webhook delivery.\n\n<!-- codecov: keep -->";
         assert!(val(&dr("feat: add webhooks", ok_b), Some(&tb), None).is_ok());
         let tu = tmpl("## Summary\n\n## Follow-up");
-        let eu = ex("feat: add webhooks", &tu.1);
-        assert!(val(&dr(&eu.1, &eu.2), Some(&tu), Some(&eu)).is_ok());
+        let eu = ex("feat: add webhooks", &tu.content);
+        assert!(val(&dr(&eu.title, &eu.body), Some(&tu), Some(&eu)).is_ok());
         let fd = fallback_draft(&ctx(None, &["feat(api): add webhooks"]));
         assert!(fd.title == "feat(api): add webhooks" && fd.body.starts_with("## Summary"));
         has(&fd.body, "- feat(api): add webhooks");
@@ -779,12 +832,15 @@ mod tests {
         hb("fix_login_bug", "Fix login bug");
         hb("main", "Main");
         let mut c = ctx(Some(tmpl("## Summary")), &["feat: add webhooks"]);
-        c.5.push(("write-prs".into(), "Always link issues.".into()));
+        c.skills.push(Guidance {
+            label: "write-prs".into(),
+            content: "Always link issues.".into(),
+        });
         let v = pr_json(&c, &sv(&["feat: previous change"]), None);
         assert!(v["branch"] == "feat/add-webhooks" && v["template"]["content"] == "## Summary");
         assert!(v["recent_pr_titles"][0] == "feat: previous change");
         assert!(v["writing_guidance_in_priority_order"][0]["content"] == "Always link issues.");
-        assert!(v["commit_subjects"][0] == "feat: add webhooks" && v["diff"] == c.3);
+        assert!(v["commit_subjects"][0] == "feat: add webhooks" && v["diff"] == c.diff);
         assert_eq!(v["diff_truncated"], false);
     }
 
@@ -804,18 +860,18 @@ mod tests {
         });
         let c = c.unwrap();
         let d = fallback_draft(&c);
-        assert!(c.2 == [subj] && c.3.contains("src/api.rs") && d.title == subj);
+        assert!(c.commits == [subj] && c.diff.contains("src/api.rs") && d.title == subj);
         assert_eq!(d.body, format!("## Summary\n\n- {subj}\n"));
         assert!(!d.body.contains("Describe the change") && !d.body.contains("## Testing"));
         let d1 = TempDir::new("kite-pr-template");
         d1.write(tp, "## Summary\n");
         let t = find_pr_template(&d1).unwrap();
-        assert!(Path::new(&t.0) == Path::new(tp) && t.1 == "## Summary\n");
+        assert!(Path::new(&t.label) == Path::new(tp) && t.content == "## Summary\n");
         let d2 = TempDir::new("kite-pr-template-dir");
         d2.write(".github/PULL_REQUEST_TEMPLATE/bugfix.md", "## Bugfix\n");
         d2.write(".github/PULL_REQUEST_TEMPLATE/feature.md", "## Feature\n");
         let t = find_pr_template(&d2).unwrap();
-        assert!(t.0.ends_with("bugfix.md") && t.1 == "## Bugfix\n");
+        assert!(t.label.ends_with("bugfix.md") && t.content == "## Bugfix\n");
         let d3 = TempDir::new("kite-pr-template-unreadable");
         let old = ".github/PULL_REQUEST_TEMPLATE/0-archive.md/old.txt";
         d3.write(old, "## Old\n");
@@ -823,19 +879,21 @@ mod tests {
         std::fs::write(leg, [0xff, 0xfe, b'\n']).unwrap();
         d3.write(".github/PULL_REQUEST_TEMPLATE/feature.md", "## Feature\n");
         let t = find_pr_template(&d3).unwrap();
-        assert!(t.0.ends_with("feature.md") && t.1 == "## Feature\n");
+        assert!(t.label.ends_with("feature.md") && t.content == "## Feature\n");
         let d4 = TempDir::new("kite-pr-template-cap");
         let cap = "a".repeat(MAX_TEMPLATE_BYTES - 1);
         let raw = [cap.as_bytes(), "é after the cap ".as_bytes(), &[0xff]].concat();
         std::fs::write(d4.join("pull_request_template.md"), raw).unwrap();
         let empty = TempDir::new("kite-pr-no-template");
-        assert!(find_pr_template(&d4).unwrap().1 == cap && find_pr_template(&empty).is_none());
+        assert!(
+            find_pr_template(&d4).unwrap().content == cap && find_pr_template(&empty).is_none()
+        );
         let r2 = init_repo();
         let f = "pull_request_template.md";
         r2.commit(f, "## Summary\n", "docs: add template");
         r2.write(f, "## Summary\n\n## Testing\n");
         let got = r2.in_cwd(|| find_pr_template(&r2)).unwrap();
-        assert_eq!(got.1, "## Summary\n\n## Testing\n");
+        assert_eq!(got.content, "## Summary\n\n## Testing\n");
     }
 
     #[cfg(unix)]
@@ -847,13 +905,13 @@ mod tests {
         r.write(".env", "ignored\n");
         r.write("docs/pr.md", "## Summary\n");
         r.write("notes/only.md", "internal notes\n");
-        let ds = [
+        for d in [
             ".github",
             ".claude/skills/write-prs",
             ".agents/skills/write-prs",
-        ];
-        ds.iter()
-            .for_each(|d| std::fs::create_dir_all(r.join(d)).unwrap());
+        ] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
         let secret = out.join("secret");
         let ln = |src: &Path, dst: &str| symlink(src, r.join(dst)).unwrap();
         ln(Path::new("notes"), "pull_request_template.md");
@@ -869,13 +927,11 @@ mod tests {
             let gp = ".github/pull_request_template.md";
             r.rm(gp);
             symlink("../docs/pr.md", r.join(gp)).unwrap();
-            assert_eq!(
-                find_pr_template(&r).unwrap(),
-                (gp.into(), "## Summary\n".into())
-            );
+            let got = find_pr_template(&r).unwrap();
+            assert!(got.label == gp && got.content == "## Summary\n");
             r.write("docs/pr.md", "local only\n");
             r.g("update-index --skip-worktree docs/pr.md");
-            assert_eq!(find_pr_template(&r).unwrap().1, "## Summary\n");
+            assert_eq!(find_pr_template(&r).unwrap().content, "## Summary\n");
         });
         let d = TempDir::new("kite-pr-user-skills");
         let user = d.join("home/.claude/skills");
@@ -884,7 +940,10 @@ mod tests {
         symlink(d.join("dotfiles/write-prs"), user.join("write-prs")).unwrap();
         symlink("/dev/zero", user.join("pr-style/SKILL.md")).unwrap();
         let got = find_pr_skills_in(&d.join("repo"), &[], &[user]);
-        let exp = [("user: write-prs".into(), "Lead with the problem.".into())];
+        let exp = [Guidance {
+            label: "user: write-prs".into(),
+            content: "Lead with the problem.".into(),
+        }];
         assert_eq!(got, exp);
     }
 
@@ -899,74 +958,58 @@ mod tests {
         d.write(p3, "---\nname: unrelated\ndescription: Formats SQL.\n---");
         let (p, u) = ([d.join(".claude/skills")], [d.join("home/.claude/skills")]);
         let sk = find_pr_skills_in(&d, &p, &u);
-        assert!(sk.len() == 1 && sk[0].0 == "project: write-prs");
-        has(&sk[0].1, "Always link issues.");
-        let cases = [
-            ("write-prs", "", true),
-            ("pr-helper", "", false),
-            ("create-pull-request", "", true),
-            ("Pull_Request_Titles", "", true),
-            ("shipit", "Use this when opening a Pull Request.", true),
-            ("shipit", "pull-request etiquette", true),
-            ("sprint-notes", "Formats SQL.", false),
-            ("prettier-config", "", false),
-            (
-                "shipit",
-                "---\nname: shipit\ndescription: Release automation.\n---\nStep 9: also open a pull request.",
-                false,
-            ),
-            (
-                "use-kite",
-                include_str!("../skills/use-kite/SKILL.md"),
-                false,
-            ),
-            (
-                "babysit-pr",
-                "---\ndescription: Monitor a pull request through review and CI.\n---",
-                false,
-            ),
-            (
-                "team-style",
-                "---\ndescription: >\n  Write concise pull request descriptions\n  for this repository.\n---",
-                true,
-            ),
-            (
-                "team-conventions",
-                "---\ndescription: Open pull requests that reviewers can scan.\n---",
-                true,
-            ),
-        ];
-        for (n, c, exp) in cases {
-            assert_eq!(pr_writing_sign(n, c).is_some(), exp, "{n}");
-        }
+        assert!(sk.len() == 1 && sk[0].label == "project: write-prs");
+        has(&sk[0].content, "Always link issues.");
+        let chk = |n, c, exp| assert_eq!(pr_writing_sign(n, c).is_some(), exp, "{n}");
+        chk("write-prs", "", true);
+        chk("pr-helper", "", false);
+        chk("create-pull-request", "", true);
+        chk("Pull_Request_Titles", "", true);
+        chk("shipit", "Use this when opening a Pull Request.", true);
+        chk("shipit", "pull-request etiquette", true);
+        chk("sprint-notes", "Formats SQL.", false);
+        chk("prettier-config", "", false);
+        let body = "---\nname: shipit\ndescription: Release automation.\n---\nStep 9: also open a pull request.";
+        chk("shipit", body, false);
+        chk(
+            "use-kite",
+            include_str!("../skills/use-kite/SKILL.md"),
+            false,
+        );
+        let bs = "---\ndescription: Monitor a pull request through review and CI.\n---";
+        chk("babysit-pr", bs, false);
+        let fold = "---\ndescription: >\n  Write concise pull request descriptions\n  for this repository.\n---";
+        chk("team-style", fold, true);
+        let open = "---\ndescription: Open pull requests that reviewers can scan.\n---";
+        chk("team-conventions", open, true);
         let d2 = TempDir::new("kite-pr-skill-order");
-        let skills = [
-            (
-                "merge-queue",
-                "Requeue a stuck merge. Never create a PR from this skill.",
-            ),
-            (
-                "shipit",
-                "Commit and push your work and open a pull request if the branch has none.",
-            ),
-            (
-                "steward",
-                "Watch the current branch's open pull request and handle CI failures.",
-            ),
-            ("write-prs", "How this team words what it ships."),
-        ];
-        for (n, desc) in skills {
+        let add = |n, desc| {
             let p = format!("home/.claude/skills/{n}/SKILL.md");
             d2.write(&p, &format!("---\nname: {n}\ndescription: {desc}\n---"));
-        }
+        };
+        add(
+            "merge-queue",
+            "Requeue a stuck merge. Never create a PR from this skill.",
+        );
+        add(
+            "shipit",
+            "Commit and push your work and open a pull request if the branch has none.",
+        );
+        add(
+            "steward",
+            "Watch the current branch's open pull request and handle CI failures.",
+        );
+        add("write-prs", "How this team words what it ships.");
         let ord = find_pr_skills_in(&d2, &[], &[d2.join("home/.claude/skills")]);
-        let names: Vec<_> = ord.iter().map(|s| s.0.as_str()).collect();
-        let exp = ["user: write-prs", "user: merge-queue", "user: shipit"];
-        assert_eq!(names, exp);
+        let names: Vec<_> = ord.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            names,
+            ["user: write-prs", "user: merge-queue", "user: shipit"]
+        );
         let d3 = TempDir::new("kite-project-codex-skills");
         let cp = ".codex/skills/pr-writing/SKILL.md";
         d3.write(cp, "Use sentence case titles.");
         let ps = find_pr_skills(&d3);
-        assert!(ps[0].0 == "project: pr-writing" && ps[0].1.contains("sentence case"));
+        assert!(ps[0].label == "project: pr-writing" && ps[0].content.contains("sentence case"));
     }
 }

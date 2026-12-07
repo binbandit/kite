@@ -25,9 +25,18 @@ impl KiteBase {
     }
 }
 
-pub(crate) type StagedPath = (Vec<u8>, bool, bool);
+pub(crate) struct StagedPath {
+    pub(crate) path: Vec<u8>,
+    pub(crate) added: bool,
+    pub(crate) is_gitlink: bool,
+}
 pub(crate) type RawRecord<'a> = (&'a [u8], &'a [u8], &'a [u8]);
-pub(crate) type Save = (String, i64, usize, usize); // commit, time, files, lines
+pub(crate) struct Save {
+    pub(crate) commit: String,
+    pub(crate) time: i64,
+    pub(crate) files: usize,
+    pub(crate) lines: usize,
+}
 pub(crate) type StatusEntry<'a> = (u8, u8, &'a [u8]);
 type Checkout = (PathBuf, String, PathBuf);
 
@@ -248,8 +257,8 @@ pub(crate) fn unstage_keeping_marks(
     };
     let unmarked: Vec<u8> = staged
         .iter()
-        .filter(|(p, added, _)| *added && !marked.contains(p.as_slice()))
-        .flat_map(|(p, _, _)| p.iter().copied().chain([0]))
+        .filter(|s| s.added && !marked.contains(s.path.as_slice()))
+        .flat_map(|s| s.path.iter().copied().chain([0]))
         .collect();
     let keep =
         unmarked.is_empty() || stdin("update-index --force-remove -z --stdin", &unmarked).is_ok();
@@ -515,7 +524,11 @@ pub(crate) fn staged_paths() -> Result<Vec<StagedPath>> {
     while let Some((chg, path, next)) = raw_record(rest)? {
         let mut f = chg.split(|&b| b == b' ');
         let (mode, added) = (f.nth(1), f.nth(2) == Some(b"A"));
-        paths.push((path.to_vec(), added, added && mode == Some(b"160000")));
+        paths.push(StagedPath {
+            path: path.to_vec(),
+            added,
+            is_gitlink: added && mode == Some(b"160000"),
+        });
         rest = next;
     }
     Ok(paths)
@@ -576,7 +589,12 @@ pub(crate) fn kite_saves(count: usize) -> Result<Vec<Save>> {
             files += 1;
             lines += num(c.next()) + num(c.next());
         }
-        saves.push((commit.into(), time, files, lines));
+        saves.push(Save {
+            commit: commit.into(),
+            time,
+            files,
+            lines,
+        });
     }
     let got = saves.len();
     let msg = format!("Expected {count} saves in history but found {got}");
