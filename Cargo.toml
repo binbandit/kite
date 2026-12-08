@@ -1,6 +1,6 @@
 [package]
 name = "kite"
-version = "2026.11.5"
+version = "2026.12.8"
 edition = "2024"
 description = "Fast quicksaves and inspectable AI-assisted landing"
 
