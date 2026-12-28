@@ -56,11 +56,11 @@ pub(crate) async fn land(opts: LandOptions) -> Result<()> {
         hooks,
         granularity,
     } = opts;
-    let Some(status) = land_preflight(push)? else {
+    let Some(clean) = land_preflight(push)? else {
         return Ok(());
     };
     let (exp_target, exp_head) = (git::head_position()?, git::run("rev-parse HEAD", &[])?);
-    let Some(scope) = collect_land_scope(allow_dirty, &status)? else {
+    let Some(scope) = collect_land_scope(allow_dirty || clean)? else {
         return Ok(());
     };
     let Some(mut plan) = plan_land(&scope, granularity, hooks, yes).await? else {
@@ -167,7 +167,8 @@ async fn plan_land(
     }
     Ok(Some(LandPlan::Whole(commits)))
 }
-fn land_preflight(push: bool) -> Result<Option<String>> {
+/// Whether the worktree is clean, or `None` when there are no commits to land.
+fn land_preflight(push: bool) -> Result<Option<bool>> {
     if git::check_ref("HEAD").is_none() {
         say!(note "No commits yet - make an initial commit before landing");
         return Ok(None);
@@ -177,17 +178,16 @@ fn land_preflight(push: bool) -> Result<Option<String>> {
     if push {
         git::branch_to_publish()?;
     }
-    let status = git::run("status --porcelain", &[])?;
-    let unmerged = status
-        .lines()
-        .any(|l| matches!(l.as_bytes(), [a, b, ..] if git::is_conflict(*a, *b)));
+    let raw = git::bytes("status --porcelain -z", &[])?;
+    let (status, _) = git::status_entries(&raw);
+    let unmerged = status.iter().any(|e| git::is_conflict(e.0, e.1));
     let conf = "This repository has unresolved merge conflicts. Resolve them and commit the merge before landing.";
     ensure!(!unmerged, "{conf}");
-    Ok(Some(status))
+    Ok(Some(status.is_empty()))
 }
-fn collect_land_scope(allow_dirty: bool, status: &str) -> Result<Option<LandScope>> {
+fn collect_land_scope(may_land: bool) -> Result<Option<LandScope>> {
     let dirty = "Working directory must be clean before `kt land`. Run `kt` to snapshot current work, or use `kt land --allow-dirty` to stash it temporarily.";
-    ensure!(allow_dirty || status.trim().is_empty(), "{dirty}");
+    ensure!(may_land, "{dirty}");
     let Some((base, save_count)) = git::kite_save_stack()? else {
         say!(dim "{}", "nothing to land - create saves with `kt` first".dimmed());
         return Ok(None);
@@ -288,9 +288,8 @@ fn run_land_transaction(build: impl FnOnce(&str, &str) -> Result<HashSet<String>
     git::ensure_no_git_operation("kt land")?;
     let prev = ensure_no_land_in_progress()?;
     let old_pre = git::check_ref(PRE_LAND_REF);
-    let clean = git::run("status --porcelain", &[])?.trim().is_empty();
     let changed = "The worktree changed while planning the land. Save or stash those changes, then run `kt land` again; no history was rewritten.";
-    ensure!(clean, "{changed}");
+    ensure!(git::is_clean()?, "{changed}");
     let target = git::head_position()?;
     let (wt, pre) = (
         git::current_worktree_key()?,

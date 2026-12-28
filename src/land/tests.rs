@@ -11,7 +11,7 @@ use crate::{
 
 fn scope_in(r: impl AsRef<Path>, allow_dirty: bool) -> Result<Option<LandScope>> {
     r.as_ref()
-        .in_cwd(|| collect_land_scope(allow_dirty, &crate::git::run("status --porcelain", &[])?))
+        .in_cwd(|| collect_land_scope(allow_dirty || crate::git::is_clean()?))
 }
 fn scope(r: impl AsRef<Path>) -> LandScope {
     scope_in(r, false).unwrap().unwrap()

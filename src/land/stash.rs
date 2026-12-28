@@ -39,7 +39,8 @@ pub(super) fn is_pending() -> Result<bool> {
     Ok(marker_path()?.try_exists()?)
 }
 pub(super) fn save() -> Result<bool> {
-    if git::trim("status --porcelain --ignore-submodules=none", &[])?.is_empty() {
+    let raw = git::bytes("status --porcelain -z --ignore-submodules=none", &[])?;
+    if git::status_entries(&raw).0.is_empty() {
         return Ok(false);
     }
     let path = marker_path()?;

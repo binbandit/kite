@@ -9,6 +9,9 @@ use std::{
 
 pub(crate) const SAVE_PREFIX: &str = "[kite] save";
 pub(crate) const DETACHED_TARGET: &str = "(detached HEAD)";
+/// Feedback and ideas kept at the repository root for agents. It is not part of the work unless Git tracks it.
+const LIST_FILE: &[u8] = b"LIST.md";
+pub(crate) const ALL_BUT_LIST: [&str; 3] = ["--", ":/", ":(top,exclude)LIST.md"];
 const DIFF_BASE: &str = "-c core.quotepath=false diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,8 +238,10 @@ pub(crate) fn is_staged(e: &StatusEntry<'_>) -> bool {
 pub(crate) fn is_intent_to_add(e: &StatusEntry<'_>) -> bool {
     e.0 == b' ' && matches!(e.1, b'A' | b'R' | b'C')
 }
-pub(crate) fn status_entries(status: &[u8]) -> Vec<StatusEntry<'_>> {
-    let (mut out, mut fields) = (Vec::new(), status.split(|&b| b == 0));
+/// The changes in `git status --porcelain -z`, and whether an untracked `LIST.md` was left out of them.
+pub(crate) fn status_entries(status: &[u8]) -> (Vec<StatusEntry<'_>>, bool) {
+    let (mut out, mut has_list) = (Vec::new(), false);
+    let mut fields = status.split(|&b| b == 0);
     while let Some(f) = fields.next() {
         let &[i, w, b' ', ref path @ ..] = f else {
             continue;
@@ -244,9 +249,18 @@ pub(crate) fn status_entries(status: &[u8]) -> Vec<StatusEntry<'_>> {
         if matches!(i, b'R' | b'C') || matches!(w, b'R' | b'C') {
             fields.next();
         }
-        out.push((i, w, path));
+        if (i, w, path) == (b'?', b'?', LIST_FILE) {
+            has_list = true;
+        } else {
+            out.push((i, w, path));
+        }
     }
-    out
+    (out, has_list)
+}
+pub(crate) fn is_clean() -> Result<bool> {
+    Ok(status_entries(&bytes("status --porcelain -z", &[])?)
+        .0
+        .is_empty())
 }
 pub(crate) fn unstage_keeping_marks(
     marked: &HashSet<&[u8]>,
@@ -699,14 +713,14 @@ mod tests {
         has(&f, &format!("  {msg}"));
         assert!(!f.contains("left in place"));
         let raw = b" M edited.rs\0R  new.rs\0UU old.rs\0 R moved.rs\0M  was.rs\0?? scratch.rs\0";
-        let es = status_entries(raw);
+        let es = status_entries(raw).0;
         let paths: Vec<_> = es.iter().map(|e| e.2).collect();
         let exp = [&b"edited.rs"[..], b"new.rs", b"moved.rs", b"scratch.rs"];
         assert_eq!(paths, exp);
         let staged: Vec<_> = es.iter().map(is_staged).collect();
         assert!(!es.iter().any(|e| is_conflict(e.0, e.1)) && staged == [false, true, false, false]);
         let chk = |raw: &[u8], exp| {
-            let e = &status_entries(raw)[0];
+            let e = &status_entries(raw).0[0];
             let got = (is_staged(e), is_conflict(e.0, e.1), is_intent_to_add(e));
             assert_eq!(got, exp);
         };
