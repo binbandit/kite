@@ -1277,4 +1277,46 @@ fn an_untracked_list_does_not_hold_up_land_or_undo() {
     );
     assert_dirty_intact(&r, &dirty);
     assert_eq!(r.read("LIST.md"), list);
+    r.g("reset -q");
+    let mut literal = kt(&r, "");
+    literal.env("GIT_LITERAL_PATHSPECS", "1");
+    assert_ok(&literal.output().unwrap());
+    assert_eq!(r.status(), "?? LIST.md\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_list_the_saves_or_a_hook_untracked_stays_private() {
+    let r = init_repo();
+    r.commit("LIST.md", "- [ ] shared\n", "docs: add list");
+    r.g("rm -q --cached LIST.md");
+    r.write("LIST.md", "- [ ] private\n");
+    ok(&r, "");
+    let saves = r.head();
+    r.sh("pre-commit", "git add -A");
+    let mut by_hand = kt(&r, "land");
+    clear_ai_env(&mut by_hand, true);
+    let refused = feed(by_hand, b"chore: untrack list\ny\n");
+    assert!(!refused.status.success());
+    has2(&err_str(&refused), "would have landed", "every save intact");
+    assert!(r.head() == saves && r.status() == "?? LIST.md\n");
+    assert_eq!(r.read("LIST.md"), "- [ ] private\n");
+
+    let r = init_repo();
+    r.save("LIST.md", "- [ ] shared\n");
+    save(&r);
+    let saves = r.head();
+    r.sh("pre-commit", "git rm -q -f --ignore-unmatch LIST.md");
+    land_ok(&r, false);
+    let landed = r.head();
+    r.write("LIST.md", "- [ ] private\n");
+    has2(&err(&r, "undo"), "Move yours aside", "Nothing was changed");
+    assert!(r.head() == landed && r.status() == "?? LIST.md\n");
+    has(&ok(&r, ""), "LIST.md left out");
+    r.write(".git/info/exclude", "LIST.md\n");
+    has(&err(&r, "undo"), "Nothing was changed");
+    assert!(r.head() == landed && r.read("LIST.md") == "- [ ] private\n");
+    r.rm("LIST.md");
+    ok(&r, "undo");
+    assert!(r.head() == saves && r.read("LIST.md") == "- [ ] shared\n");
 }

@@ -562,14 +562,31 @@ pub(super) fn begin_completed_undo(
     from_head: &str,
 ) -> Result<UndoTx> {
     let owner = git::current_worktree_key()?;
-    let create_ka = if land.keepalive_ref.is_empty() {
-        land.keepalive_ref = unique_kite_ref("refs/kite/keepalive/undo-");
-        true
-    } else {
+    let create_ka = land.keepalive_ref.is_empty();
+    // Look on disk: Git hides an ignored file from its status, then overwrites it.
+    let list_on_disk = git::repo_root()?
+        .join(git::LIST_FILE)
+        .symlink_metadata()
+        .is_ok();
+    if list_on_disk || !create_ka {
+        let list = git::LIST_FILE;
+        let saves = [&land.keepalive_ref, &land.pre_land_sha][usize::from(create_ka)];
+        let ask = format!("{saves}\n{saves}:{list}\n{from_head}:{list}\n");
+        let found = git::stdin("cat-file --batch-check=%(objectname)", ask.as_bytes())?;
+        let found: Vec<&str> = found.lines().collect();
+        let [tip, saved, landed] = found[..] else {
+            bail!("Git did not say what the saves hold; undo stopped safely")
+        };
         let m = "The completed land's keepalive ref moved; undo stopped safely";
-        check_ref(&land.keepalive_ref, &land.pre_land_sha, m)?;
-        false
-    };
+        ensure!(tip == land.pre_land_sha, "{m}");
+        let missing = |object: &str| object.ends_with(" missing");
+        let in_the_way = "The saves to restore include `LIST.md`, and an untracked `LIST.md` is in its place. Move yours aside, then run `kt undo` again. Nothing was changed.";
+        let replaces_list = list_on_disk && missing(landed) && !missing(saved);
+        ensure!(!replaces_list, "{in_the_way}");
+    }
+    if create_ka {
+        land.keepalive_ref = unique_kite_ref("refs/kite/keepalive/undo-");
+    }
     let mut tx = RefTx::new();
     let phase = P::Undoing {
         land: land.clone(),

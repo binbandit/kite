@@ -418,6 +418,12 @@ fn create_commits(
                     "A commit hook changed {path:?}, which is outside this commit's planned files. Keep hook staging limited to the current commit's files."
                 );
                 ensure!(planned.contains(path.as_str()), "{msg}");
+                // The saves' own spelling can differ from the file's where names ignore case.
+                let untracked_list = path.eq_ignore_ascii_case(git::LIST_FILE)
+                    && entries.get(&path).is_some_and(|e| e.starts_with("000000 "))
+                    && git::repo_root()?.join(&path).symlink_metadata().is_ok();
+                let landed_list = "A commit hook staged `LIST.md`, which these saves stop tracking, so your untracked copy would have landed. Make the hook stage only the files it changes, not everything.";
+                ensure!(!untracked_list, "{landed_list}");
                 hook_changes.insert(path);
             }
         }
