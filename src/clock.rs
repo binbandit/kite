@@ -147,7 +147,7 @@ mod tests {
         let mut z = DYNAMIC_TIME_ZONE_INFORMATION {
             Bias: 480,
             DaylightBias: -60,
-            DynamicDaylightTimeDisabled: true,
+            DynamicDaylightTimeDisabled: 1,
             ..Default::default()
         };
         assert_eq!((off(&z, SUMMER), off(&z, WINTER)), (-8, -8));
