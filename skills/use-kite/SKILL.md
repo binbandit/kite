@@ -18,7 +18,7 @@ Use Kite instead of manual staging and WIP commits when the repository's workflo
 2. Choose the command that matches the user's intent.
 
 - Use `kt go <name>` only when the user explicitly wants a fresh branch or the current branch is clearly the wrong place to start the work.
-- Use `kt` to quicksave tracked and untracked changes without hooks. An existing staged selection limits the save to that selection; other work remains unsaved.
+- Use `kt` to quicksave tracked and untracked changes without hooks. An existing staged selection limits the save to that selection; other work remains unsaved. An untracked `LIST.md` at the repository root is left out; run `git add LIST.md` only when the user wants it committed.
 - Use `kt land` to preview and rewrite contiguous Kite saves into grouped local commits. For a long run of saves that should keep its shape, use `kt land --granularity fine` (commits follow the history window by window) or `--granularity per-save` (every save kept, only its message rewritten). Only choose these when the user wants more commits or history that follows the saves.
 - Use `kt publish` to push a landed branch after review.
 - Use `kt pr` to open a GitHub pull request for a landed branch. It requires `gh` and publishes the branch before previewing the title and body. Declining the preview prevents PR creation or editing, but does not undo the push. An existing PR can receive new commits and a refreshed body.

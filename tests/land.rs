@@ -118,6 +118,12 @@ fn hooked(h: &str) -> TempDir {
 fn lines10(a: &str, b: &str) -> String {
     format!("1\n2\n3\n4\n5\n6\n7\n{a}\n9\n{b}\n")
 }
+/// Stage an edit to the line `SED_HOOK` rewrites, then take it back in the file: only the staging conflicts.
+#[cfg(unix)]
+fn stage_edit_hook_overrides(r: &TempDir) {
+    r.stage("tracked.txt", &lines10("mine", "10"));
+    r.write("tracked.txt", &lines10("8", "ten"));
+}
 #[cfg(unix)]
 fn git_wrapper(script: &str) -> (TempDir, std::ffi::OsString, std::path::PathBuf) {
     let env_path = std::env::var_os("PATH").unwrap();
@@ -1116,7 +1122,7 @@ fn dirty_restore_hook_and_conflict_edge_cases() {
     let r = init_repo();
     r.save("tracked.txt", &lines10("8", "10"));
     r.sh("pre-commit", SED_HOOK);
-    r.stage("tracked.txt", &lines10("8", "ten"));
+    stage_edit_hook_overrides(&r);
     has(&land_ok(&r, true), "not what you had staged");
     assert_eq!(r.read("tracked.txt"), lines10("eight", "ten"));
     assert!(r.status() == " M tracked.txt\n" && !pending(&r));
@@ -1163,7 +1169,7 @@ fn dirty_restore_hook_and_conflict_edge_cases() {
     r.write("config.txt", "committed\n");
     r.ca("[kite] save 12:00:00");
     r.sh("pre-commit", SED_HOOK);
-    r.stage("tracked.txt", &lines10("8", "ten"));
+    stage_edit_hook_overrides(&r);
     r.g("rm -q --cached config.txt");
     r.write("config.txt", "SECRET=local\n");
     r.write(".gitignore", "config.txt\n");
@@ -1248,4 +1254,27 @@ fn dirty_restore_permission_errors() {
         has(&locked_land(&r, "locked"), "unable to unlink");
         assert!(r.join("locked/old.txt").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_list_does_not_hold_up_land_or_undo() {
+    let r = hooked("echo '- [ ] added by a hook' >> LIST.md");
+    r.write("LIST.md", "- [ ] an idea\n");
+    let saves = r.head();
+    has(&land_ok(&r, false), "Landed");
+    ok(&r, "undo");
+    assert_eq!(r.head(), saves);
+    let list = "- [ ] an idea\n- [ ] added by a hook\n";
+    assert_eq!(r.read("LIST.md"), list);
+    r.rm(".git/hooks/pre-commit");
+    assert!(!land_ok(&r, true).contains("Restored your uncommitted work"));
+    r.save("tracked.txt", "saved again\n");
+    let dirty = make_dirty(&r);
+    has(
+        &land_ok(&r, true),
+        "Restored your uncommitted work and staging",
+    );
+    assert_dirty_intact(&r, &dirty);
+    assert_eq!(r.read("LIST.md"), list);
 }

@@ -193,7 +193,13 @@ fn save() -> Result<()> {
     git::ensure_no_git_operation("kt")?;
     let cmd = "status --porcelain -z --ignore-submodules=none --untracked-files=normal";
     let raw = git::bytes(cmd, &[])?;
-    let status = git::status_entries(&raw);
+    let (status, has_list) = git::status_entries(&raw);
+    let staged_by_kite = !status.iter().any(git::is_staged);
+    let (paths, left_out): (&[&str], _) = if staged_by_kite && has_list {
+        (&git::ALL_BUT_LIST, " (LIST.md left out)")
+    } else {
+        (&[], "")
+    };
     let conf = "This repository has unresolved conflicts. Fix the conflicted files and `git add` them before saving.";
     ensure!(!status.iter().any(|e| git::is_conflict(e.0, e.1)), "{conf}");
     if status.is_empty() {
@@ -202,16 +208,16 @@ fn save() -> Result<()> {
             Ok(None) => "nothing to save".into(),
             Err(_) => "nothing new".into(),
         };
+        let note = format!("{note}{left_out}");
         say!("{} {}", "·".dimmed(), note.dimmed());
         return Ok(());
     }
-    let staged_by_kite = !status.iter().any(git::is_staged);
     let marked: HashSet<&[u8]> = status
         .iter()
         .filter(|e| git::is_intent_to_add(e))
         .map(|e| e.2)
         .collect();
-    if staged_by_kite && let Err(err) = git::ok("add -A", &[]) {
+    if staged_by_kite && let Err(err) = git::ok("add -A", paths) {
         let staged = (!marked.is_empty())
             .then(|| git::staged_paths().ok())
             .flatten();
@@ -228,7 +234,8 @@ fn save() -> Result<()> {
         }
         return Err(err);
     }
-    say!(dim "{}", format!("saved {}", pluralize(staged.len(), "file")).dimmed());
+    let saved = pluralize(staged.len(), "file");
+    say!(dim "{}", format!("saved {saved}{left_out}").dimmed());
     if staged_by_kite {
         for s in staged.iter().filter(|s| s.is_gitlink) {
             let raw = String::from_utf8_lossy(&s.path);
@@ -406,6 +413,28 @@ mod tests {
         let mut c = std::process::Command::new("git");
         let _ = c.args(["merge", "side"]).current_dir(&r.path).output();
         ehas(sv(&r), "merge in progress");
+    }
+
+    #[test]
+    fn save_leaves_out_an_untracked_list_until_git_tracks_it() {
+        let _l = acquire_cwd_lock();
+        let saved = |r: &TempDir| r.g("show --name-only --format= HEAD");
+        let r = init_repo();
+        let before = r.head();
+        r.write("LIST.md", "- [ ] an idea\n");
+        sv(&r).unwrap();
+        assert!(r.head() == before && r.status() == "?? LIST.md\n");
+        r.write("tracked.txt", "work\n");
+        r.write("docs/LIST.md", "part of the docs\n");
+        sv(&r).unwrap();
+        assert_eq!(saved(&r), "docs/LIST.md\ntracked.txt\n");
+        assert_eq!(r.status(), "?? LIST.md\n");
+        r.g("add LIST.md");
+        sv(&r).unwrap();
+        assert_eq!(saved(&r), "LIST.md\n");
+        r.write("LIST.md", "- [x] an idea\n");
+        sv(&r).unwrap();
+        assert!(saved(&r) == "LIST.md\n" && r.clean());
     }
 
     #[test]

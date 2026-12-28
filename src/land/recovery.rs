@@ -429,9 +429,8 @@ fn undo_last_land(state: PreLandState) -> Result<()> {
         }
         S::Atomic(oid, P::Completed { land }) => {
             let from = guard_undo_target(&git::head_position()?, &land)?;
-            let clean = git::run("status --porcelain", &[])?.trim().is_empty();
             let dirty = "Working directory is not clean. Please `kt` your changes or stash them before undoing.";
-            ensure!(clean, "{dirty}");
+            ensure!(git::is_clean()?, "{dirty}");
             begin_completed_undo(oid, land, &from)?
         }
         S::Atomic(

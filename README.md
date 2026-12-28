@@ -145,6 +145,7 @@ The zero-friction quicksave. Run this constantly while you work.
 - If the worktree is clean, Kite exits without creating a commit.
 - If you already staged a deliberate subset, Kite quicksaves only that staged selection.
 - Otherwise Kite runs `git add -A` and snapshots tracked plus untracked changes.
+- An untracked `LIST.md` at the repository root is left out, and Kite says so. It is a place to keep feedback and ideas for agents, not part of the work. To save it like any other file, `git add LIST.md` once.
 - A Git repository inside the worktree that is not a submodule is saved the way `git add -A` saves it: as a pointer to its commit, without its files. Kite says so when a save adds one.
 - Changes inside a submodule must be saved in that submodule first. Kite reports them even when Git is configured to hide submodule changes.
 - Quicksaves disable all commit hooks, including message preparation and post-commit hooks.
@@ -160,7 +161,7 @@ Synthesizes contiguous Kite quicksaves into a polished local history.
 
 - Requires an existing `HEAD` commit.
 - In a shallow clone, saves that reach the clone's edge cannot be landed, and the save at the edge cannot be undone, because the commit they start from is not there. Kite stops and asks for `git fetch --unshallow`.
-- By default, requires a clean working tree. If you still have WIP changes, run `kt` first or stash them.
+- By default, requires a clean working tree. If you still have WIP changes, run `kt` first or stash them. An untracked `LIST.md` at the repository root does not count, here or in `kt undo`.
 - Use `--allow-dirty` to land while your worktree is dirty; `kt` temporarily stashes and restores those changes, retaining a named stash backup. If a commit hook committed changes to the same lines, the work comes back unstaged or with conflict markers and Kite says which. If a file a hook changed or created afterwards is in the way, the restore stops and says which, with your work still in the stash; set that file aside and `kt undo` finishes it. Kite never deletes a file to make room, so untracked files Git had already put back stay where they are.
 - If interrupted while those changes are stashed, run `kt undo` in the same worktree to recover them, including the staged selection when it still applies. Nothing is stashed until the plan is accepted, so an interruption while waiting for AI or at the preview leaves your work in place: rerun `kt land`, not `kt undo`, which would undo your latest save instead.
 - Works on a detached `HEAD`: the landed commits are left under `HEAD` itself and no branch is moved. `--push` still needs a branch, and says so before anything is rewritten.
