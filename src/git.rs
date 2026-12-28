@@ -10,8 +10,9 @@ use std::{
 pub(crate) const SAVE_PREFIX: &str = "[kite] save";
 pub(crate) const DETACHED_TARGET: &str = "(detached HEAD)";
 /// Feedback and ideas kept at the repository root for agents. It is not part of the work unless Git tracks it.
-const LIST_FILE: &[u8] = b"LIST.md";
-pub(crate) const ALL_BUT_LIST: [&str; 3] = ["--", ":/", ":(top,exclude)LIST.md"];
+pub(crate) const LIST_FILE: &str = "LIST.md";
+/// The brackets make Git match that one path. Spelled plainly, it would match everything in a folder of that name too.
+pub(crate) const ALL_BUT_LIST: [&str; 3] = ["--", ":/", ":(top,exclude,glob)LIST.m[d]"];
 const DIFF_BASE: &str = "-c core.quotepath=false diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,7 +250,7 @@ pub(crate) fn status_entries(status: &[u8]) -> (Vec<StatusEntry<'_>>, bool) {
         if matches!(i, b'R' | b'C') || matches!(w, b'R' | b'C') {
             fields.next();
         }
-        if (i, w, path) == (b'?', b'?', LIST_FILE) {
+        if (i, w, path) == (b'?', b'?', LIST_FILE.as_bytes()) {
             has_list = true;
         } else {
             out.push((i, w, path));

@@ -217,7 +217,7 @@ fn save() -> Result<()> {
         .filter(|e| git::is_intent_to_add(e))
         .map(|e| e.2)
         .collect();
-    if staged_by_kite && let Err(err) = git::ok("add -A", paths) {
+    if staged_by_kite && let Err(err) = git::ok("--no-literal-pathspecs add -A", paths) {
         let staged = (!marked.is_empty())
             .then(|| git::staged_paths().ok())
             .flatten();
@@ -435,6 +435,13 @@ mod tests {
         r.write("LIST.md", "- [x] an idea\n");
         sv(&r).unwrap();
         assert!(saved(&r) == "LIST.md\n" && r.clean());
+
+        let r = init_repo();
+        r.commit("LIST.md/old.txt", "old\n", "docs: a folder of that name");
+        fs::remove_dir_all(r.join("LIST.md")).unwrap();
+        r.write("LIST.md", "- [ ] an idea\n");
+        sv(&r).unwrap();
+        assert!(saved(&r) == "LIST.md/old.txt\n" && r.status() == "?? LIST.md\n");
     }
 
     #[test]
