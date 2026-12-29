@@ -1,0 +1,98 @@
+/* Read class names from src only. Left to search, Tailwind can pick up the build's own output. */
+@import "tailwindcss" source("..");
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+@import "@fontsource/special-gothic-expanded-one/latin-400.css";
+@import "@fontsource-variable/special-gothic/wght.css";
+@import "@fontsource-variable/commit-mono/wght.css";
+@import "./home.css";
+@import "./docs.css";
+
+@theme {
+  --font-sans: "Special Gothic Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Special Gothic Expanded One", "Special Gothic Variable", ui-sans-serif, sans-serif;
+  --font-mono: "Commit Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+
+  --color-fd-background: #f7fbff;
+  --color-fd-foreground: #08184a;
+  --color-fd-muted: #e8f2fc;
+  --color-fd-muted-foreground: #4a5a86;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #08184a;
+  --color-fd-card: #ffffff;
+  --color-fd-card-foreground: #08184a;
+  --color-fd-border: #08184a1f;
+  --color-fd-primary: #0b4fc4;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-secondary: #e8f2fc;
+  --color-fd-secondary-foreground: #08184a;
+  --color-fd-accent: #d8eafb;
+  --color-fd-accent-foreground: #08184a;
+  --color-fd-ring: #2f86ee;
+  --color-fd-overlay: #08184a55;
+}
+
+/* Ripstop. Keep in step with src/lib/palette.ts. */
+@theme static {
+  --color-ink: #08184a;
+  --color-cloud: #ffffff;
+  --color-flare: #ff3b2f;
+  --color-marigold: #ffc400;
+  --color-pink: #ff8ac6;
+  --color-sky: #2f86ee;
+}
+
+.dark {
+  --bow-knot: #fff;
+  --color-fd-background: #0b1440;
+  --color-fd-foreground: #eaf0ff;
+  --color-fd-muted: #15215a;
+  --color-fd-muted-foreground: #a9b7e6;
+  --color-fd-popover: #111c50;
+  --color-fd-popover-foreground: #eaf0ff;
+  --color-fd-card: #101a4b;
+  --color-fd-card-foreground: #eaf0ff;
+  --color-fd-border: #c3d2ff24;
+  --color-fd-primary: #8fc1ff;
+  --color-fd-primary-foreground: #08184a;
+  --color-fd-secondary: #18256299;
+  --color-fd-secondary-foreground: #eaf0ff;
+  --color-fd-accent: #1f2d70;
+  --color-fd-accent-foreground: #ffffff;
+  --color-fd-ring: #8fc1ff;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  /* biome-ignore lint/complexity/noImportantStyles: overrides the scroll lock's own styles */
+  margin-right: 0 !important;
+  /* biome-ignore lint/complexity/noImportantStyles: as above */
+  --removed-body-scroll-bar-size: 0 !important;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 1.0625rem;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--color-marigold);
+  color: var(--color-ink);
+}
+
+:focus-visible {
+  outline: 3px solid var(--color-marigold);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+/* The weave of the sail, for flat panels of cloth. Set the colour with `background-color`. */
+@utility ripstop {
+  background-image:
+    repeating-linear-gradient(0deg, rgb(8 24 74 / 0.09) 0 1px, transparent 1px 11px),
+    repeating-linear-gradient(90deg, rgb(8 24 74 / 0.09) 0 1px, transparent 1px 11px);
+}

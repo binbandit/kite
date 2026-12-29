@@ -1,0 +1,22 @@
+---
+title: Work without a branch
+description: On a tag, in a worktree or on a colleague's commit, you can save and land without naming a branch.
+---
+
+Git calls this a detached `HEAD`. Kite's local commands work there as they do anywhere else.
+
+- `kt` stacks saves on the commit you are on.
+- `kt land` rewrites them and leaves you on the result. No branch is created or moved.
+- `kt undo` takes either one back.
+
+## When you do need a branch
+
+`kt publish`, `kt pr`, `kt ship` and `kt land --push` need a name to push to. They stop before changing anything. Give your work a name and run them again:
+
+```bash
+git switch -c my-fix
+```
+
+## Leaving
+
+If you switch away from commits that no branch holds, Git will eventually delete them. `kt go` refuses to do that. Create a branch first with the command above.

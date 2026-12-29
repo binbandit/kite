@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <title>Kite</title>
+  <g transform="translate(20 4) rotate(12 39 56)">
+    <path fill="#ff3b2f" d="M36.6 3.6V104L1.4 31.5z"/>
+    <path fill="#ffc400" d="M41.4 3.6 61 19.4 41.4 42.4z"/>
+    <path fill="#2f86ee" d="M64.2 22 76.6 31.5 61.4 72.6 43.6 49.6z"/>
+    <path fill="#ff8ac6" d="M41.4 54.4 58.9 77.2 41.4 104z"/>
+  </g>
+</svg>

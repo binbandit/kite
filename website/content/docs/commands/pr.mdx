@@ -1,0 +1,37 @@
+---
+title: kt pr
+description: Draft a pull request from your commits, check it, and open it.
+---
+
+```bash
+kt pr
+```
+
+Kite pushes the branch, drafts a title and description, shows you both, and opens the pull request when you agree. It needs the [GitHub CLI](https://cli.github.com), signed in.
+
+<Note>The branch is pushed before the preview. If you decline, no pull request is opened, but the push stays.</Note>
+
+Land your saves first. Kite will not open a pull request that still contains them.
+
+## What the draft is based on
+
+- What the branch changes.
+- Your pull request template, in any of the places GitHub looks for one. Sections that do not apply are left out.
+- The titles of recently merged pull requests.
+- Any skill in the repository for writing pull requests, such as `.claude/skills/write-prs`. Your own skills in your home folder come second.
+
+Without AI, Kite writes a plain summary from your commit titles.
+
+## If a pull request is already open
+
+Kite pushes your new commits and checks whether the description still fits. If not, it offers a new one that keeps your structure and the notes people have added. If someone edits the pull request on GitHub in the meantime, Kite stops rather than overwrite them.
+
+## Options
+
+| Option | What it does |
+| --- | --- |
+| `--draft` | Open it as a draft. |
+| `--base` | Merge into a different branch, such as `release/1.2`. |
+| `-y`, `--yes` | Skip the confirmation. |
+
+Working from a fork? See [Contribute from a fork](/docs/guides/forks).

@@ -1,0 +1,88 @@
+---
+title: First flight
+description: Save, land and undo on a practice prompt, then do it for real.
+---
+
+This prompt is a small model of Kite. Nothing in it touches your computer. The kite's tail above it is the branch: each small bow is a save, and each large one is a commit.
+
+<Practice />
+
+Try this:
+
+1. Run `kt` a few times. Each one ties another save to the tail.
+2. Run `kt land` and answer `y`. The saves become commits, grouped by colour.
+3. Run `kt undo`. The saves come back.
+
+That is most of Kite. The rest of this page is the same loop in your own repository.
+
+## Start a branch
+
+If you are already on the branch you want, skip this.
+
+```bash
+kt go stripe-webhooks
+```
+
+The branch starts from the latest version of your default branch. If a branch with that name already exists, here or on the remote, Kite switches to it.
+
+## Save as you go
+
+```bash
+kt
+```
+
+Run it after every step you would not want to lose: when a test passes, before you try something risky, when you get up for coffee. Commit hooks do not run, so it takes no time.
+
+<Terminal>{`
+$ kt
+· saved 1 file
+$ kt
+· saved 3 files
+`}</Terminal>
+
+## Land it
+
+```bash
+kt land
+```
+
+Kite proposes commits and lists the files in each one.
+
+<Terminal>{`
+$ kt land
+· Plan: 7 saves → 3 commits
+
+  1. feat(webhooks): verify and store Stripe events
+     ├─ src/webhooks/handler.ts
+     ├─ src/webhooks/verify.ts
+     └─ tests/webhooks.test.ts
+
+  2. feat(checkout): show payment status in the modal
+     ├─ src/checkout/Modal.tsx
+     └─ src/checkout/status.ts
+
+  3. docs: explain local webhook testing
+     └─ README.md
+
+· Rewrite history? [y/N]: y
+✓ Landed - review, then kt publish or kt pr
+`}</Terminal>
+
+Answer `n` and nothing happens. Answer `y`, look at the result with `git log`, and if you do not like it:
+
+```bash
+kt undo
+```
+
+## Send it
+
+Push the branch, or go straight to a pull request:
+
+```bash
+kt publish
+kt pr
+```
+
+`kt pr` pushes for you, drafts a title and description, and asks before it opens anything.
+
+Once you trust the loop, [`kt ship`](/docs/commands/ship) runs all of it at once.

@@ -1,0 +1,45 @@
+---
+title: Configuration
+description: Kite has no config file. Everything is an environment variable, and most people need only one.
+---
+
+```bash
+export OPENAI_API_KEY="sk-..."
+```
+
+## AI
+
+When a row lists several names, Kite uses the first one that is set.
+
+| Setting | Variables | Default |
+| --- | --- | --- |
+| API key | `KITE_OPENAI_API_KEY` `OPENAI_API_KEY` `KITE_API_KEY` `OPENAI_KEY` `AI_GATEWAY_API_KEY` | None |
+| Base URL | `KITE_OPENAI_URL` `KITE_OPENAI_BASE_URL` `OPENAI_URL` `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
+| Model | `KITE_OPENAI_MODEL` `OPENAI_MODEL` | `gpt-5.4` |
+| Reasoning effort | `KITE_OPENAI_REASONING_EFFORT` | `low` |
+| Timeout per request, in seconds | `KITE_OPENAI_TIMEOUT_SECS` | `120` |
+| Requests at once | `KITE_OPENAI_CONCURRENCY` | `4` |
+
+`AI_GATEWAY_API_KEY` is only used when the base URL is not OpenAI's.
+
+## Use another endpoint
+
+Any service that speaks the OpenAI Responses API will do. Kite accepts a base URL with or without `/v1`, and removes `/responses` or `/chat/completions` if you paste the full address.
+
+```bash
+export KITE_OPENAI_URL="https://gateway.example.com/v1"
+export KITE_OPENAI_API_KEY="..."
+export KITE_OPENAI_MODEL="your-model"
+```
+
+If a model does not accept a reasoning effort, Kite tries again without it.
+
+## What is sent
+
+`kt land` sends the changes in your saves and some recent commit messages to the endpoint you configured. `kt pr` sends the branch's changes and commits, your pull request template, recent pull request titles, and any skills you have for writing pull requests. Very large diffs are shortened first.
+
+If your code cannot leave your network, point Kite at an endpoint inside it, or leave the key unset and write the message yourself.
+
+## Babysitting
+
+`KITE_AGENT` chooses the agent for [`kt ship --babysit`](/docs/guides/agents) when you do not pass `--claude` or `--codex`. Set it to `claude` or `codex`.

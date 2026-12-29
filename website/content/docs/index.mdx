@@ -1,0 +1,38 @@
+---
+title: What Kite does
+description: Kite lets you save constantly while you work, then turns those saves into commits worth reviewing.
+---
+
+Good Git history takes attention, and it asks for it at the worst time: while you are in the middle of something. So most people either stop to write careful commits, or stack up `wip` and clean up later by hand.
+
+Kite splits the two jobs. While you work, `kt` saves everything in one go, with no message and no hooks. When the work is ready, `kt land` reads what those saves changed and rewrites them as a few commits with real messages.
+
+<LandDiagram />
+
+## The commands you will use
+
+| Command | What it does |
+| --- | --- |
+| [`kt`](/docs/commands/save) | Saves everything you have changed. |
+| [`kt land`](/docs/commands/land) | Turns your saves into reviewable commits, after showing you the plan. |
+| [`kt undo`](/docs/commands/undo) | Takes back the last save, or the last land. |
+| [`kt publish`](/docs/commands/publish) | Pushes the branch. |
+| [`kt pr`](/docs/commands/pr) | Opens a pull request on GitHub. |
+| [`kt ship`](/docs/commands/ship) | Does all of it: save, land, publish, pull request. |
+
+There is also [`kt go`](/docs/commands/go), which starts or resumes a branch. You only need it when you are not already on the right one.
+
+## What it will not do
+
+A tool that rewrites history needs limits. These are Kite's:
+
+- It only ever rewrites its own `[kite] save` commits, and only the ones on top of your branch.
+- It shows you the plan first, and nothing changes until you accept it.
+- It lands locally. Nothing is pushed until you ask.
+- It records where you were, so `kt undo` can put everything back.
+
+[What Kite promises](/docs/reference/safety) covers these in detail.
+
+## Next
+
+[Install Kite](/docs/install), then take the [first flight](/docs/first-flight). It has a practice prompt, so you can try the whole loop before you touch a real repository.

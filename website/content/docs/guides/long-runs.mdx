@@ -1,0 +1,46 @@
+---
+title: Land a long run
+description: Days of saves should not become one enormous commit. Choose how closely the history follows your work.
+---
+
+By default Kite looks at all your saves together and proposes the fewest commits that make sense. That suits an afternoon's work. After several days, or several agents, you get a few huge commits that say very little.
+
+`--granularity` changes that.
+
+<GranularityDiagram />
+
+## coarse
+
+```bash
+kt land
+```
+
+The default. All the saved changes are planned at once and grouped by topic.
+
+## fine
+
+```bash
+kt land --granularity fine
+```
+
+Kite cuts your saves into windows and plans each one by itself. A window ends:
+
+- at a pause of 30 minutes or more
+- after 12 saves
+- after 5,000 changed lines or 300 changed files
+
+The windows land in order, and each ends on a state you actually saved.
+
+## per-save
+
+```bash
+kt land --granularity per-save
+```
+
+Every save stays a commit of its own. Only its message changes.
+
+## What is different about fine and per-save
+
+- **More requests.** `fine` sends one request per window, and `per-save` one for every eight saves. Up to four run at once. If any fails, no history changes.
+- **No message by hand.** One message cannot describe a whole history, so there is no fallback without AI. Try again, or land with `coarse`.
+- **Hooks run in a private checkout.** They see exactly the files in each commit. They do not see untracked files such as `node_modules`, so a hook that needs those will fail. See [Work with commit hooks](/docs/guides/commit-hooks).

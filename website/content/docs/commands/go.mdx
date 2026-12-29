@@ -1,0 +1,26 @@
+---
+title: kt go
+description: Start a branch, or pick one up where it was left.
+---
+
+```bash
+kt go stripe-webhooks
+```
+
+- If the branch does not exist, Kite creates it from the latest version of your default branch.
+- If it exists on your machine, Kite switches to it.
+- If it exists only on `origin`, Kite checks it out with its commits. This is how you carry on from another computer, or pick up a colleague's branch.
+
+You never have to use it. `kt`, `kt land` and the rest work on whichever branch you are on.
+
+## When it stops
+
+**It cannot reach the remote.** Kite stops instead of starting from an old copy.
+
+**The branch was deleted on the remote, but your clone still remembers it.** It may have been merged, or it may hold commits that exist nowhere else. Kite names both ways forward and lets you choose.
+
+**You are on commits that no branch holds.** Switching away would lose them. Keep them first with `git switch -c <name>`.
+
+## Which branch it starts from
+
+The default branch of `origin`, or of the parent repository if you [work from a fork](/docs/guides/forks). To use a different one, set it once with `git remote set-head origin <branch>`.

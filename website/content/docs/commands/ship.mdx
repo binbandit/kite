@@ -1,0 +1,38 @@
+---
+title: kt ship
+description: Save, land, publish and open the pull request in one go.
+---
+
+```bash
+kt ship
+```
+
+This is `kt`, `kt land`, `kt publish` and `kt pr` in a row, with one push. It accepts the commit plan and the pull request draft for you, so use the separate commands when you want to review them first.
+
+Kite checks where the pull request will go before it saves anything. It never merges.
+
+## Options
+
+| Option | What it does |
+| --- | --- |
+| `--draft` | Open the pull request as a draft. |
+| `--base` | Merge into a different branch. |
+| `-g`, `--granularity` | How finely to split the saves, as for [`kt land`](/docs/guides/long-runs). |
+| `-t`, `--tag` | Add a reference such as `PROJ-123` to every commit title. |
+| `--no-verify` | Skip commit hooks while landing. The pre-push hook still runs. |
+| `--babysit` | Hand the open pull request to an agent. |
+| `--claude`, `--codex` | Which agent to use. |
+
+## If a step fails
+
+`kt ship` stops at the first problem and keeps what it has finished. Fix the cause and run it again: it carries on from there, even if there is nothing left to save or land.
+
+It still asks before replacing commits on the remote that are not yours.
+
+## Stay until it merges
+
+```bash
+kt ship --babysit --claude
+```
+
+Once the pull request is open, Kite starts Claude Code or Codex in your terminal and asks it to see the pull request through review. Kite checks every 30 seconds, and closes the agent when the pull request is merged or closed. [Work with agents](/docs/guides/agents) explains the setup.

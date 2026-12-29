@@ -1,0 +1,33 @@
+---
+title: kt
+description: Save everything you have changed. No message, no hooks, no questions.
+---
+
+```bash
+kt
+```
+
+Kite stages every change, tracked and untracked, and commits it as `[kite] save` with the time. If nothing has changed, it does nothing.
+
+Saves skip all commit hooks. Your hooks run later, when `kt land` writes the real commits.
+
+## Save only part of your work
+
+Stage what you want first. When Kite finds staged changes, it saves only those and leaves the rest alone.
+
+```bash
+git add src/webhooks
+kt
+```
+
+## Saved something by mistake
+
+[`kt undo`](/docs/commands/undo) puts the changes straight back in your working tree.
+
+## Special cases
+
+**`LIST.md`.** An untracked `LIST.md` at the root of the repository is left out, and Kite says so. It is a place to keep notes for agents. Run `git add LIST.md` once if you want it saved like any other file.
+
+**Submodules.** Save changes inside a submodule from within that submodule first. Kite tells you when there are some.
+
+**Nested repositories.** A Git repository inside your project that is not a submodule is saved as a pointer to its commit, without its files. This is what `git add -A` does, and Kite tells you when it happens.
