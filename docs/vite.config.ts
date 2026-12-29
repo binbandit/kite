@@ -20,7 +20,7 @@ const files = [
 ];
 
 export default defineConfig({
-  base: `${new URL(siteUrl).pathname}/`,
+  base: new URL(siteUrl).pathname.replace(/\/?$/, '/'),
   server: {
     port: 3000,
   },

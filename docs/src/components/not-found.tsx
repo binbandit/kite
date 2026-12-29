@@ -1,4 +1,3 @@
-import { Link } from '@tanstack/react-router';
 import { FlightCanvas } from '@/scene/flight-canvas';
 import { HomeNav } from './home/home-nav';
 
@@ -10,11 +9,9 @@ export function NotFound() {
       <section className="lost" data-flight="lost">
         <h1>That page crashed.</h1>
         <p>
-          There is nothing at this address. Try the{' '}
-          <Link to="/docs/$" params={{ _splat: '' }}>
-            docs
-          </Link>
-          , or go back to the <Link to="/">start</Link>.
+          {/* Plain links, so the browser leaves this page even when the scene keeps it busy. */}
+          There is nothing at this address. Try the <a href={`${import.meta.env.BASE_URL}docs`}>docs</a>, or
+          go back to the <a href={import.meta.env.BASE_URL}>start</a>.
         </p>
       </section>
     </main>
