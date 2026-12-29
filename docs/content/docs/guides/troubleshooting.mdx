@@ -1,0 +1,48 @@
+---
+title: Troubleshooting
+description: What Kite's messages mean, and what to do next.
+---
+
+Find the message Kite printed, and do what it says there. Do not reach for `kt undo` just to be safe: after a land that worked, it takes the whole land back, on the remote too if you have published it.
+
+## A `kt land` was interrupted
+
+The land was stopped part of the way through, by Ctrl-C, a crash or a closed terminal. Kite will not do anything else in this worktree until you recover it:
+
+```bash
+kt undo
+```
+
+Your saves come back, along with any changes that `--allow-dirty` had set aside. Run it in the same worktree, and do not delete the worktree first.
+
+If Kite was still waiting for the AI, or for your answer, nothing had been changed. Just run `kt land` again.
+
+## AI unavailable
+
+Kite shows the message from the endpoint, such as a rejected key or an unknown model. Type one commit message to land anyway, or leave it blank to stop.
+
+The usual causes are a missing `OPENAI_API_KEY`, a model your key cannot use, or a wrong base URL. See [Configuration](/docs/reference/configuration).
+
+## Git hook blocked the commit
+
+Your saves are intact. Fix what the hook reported, run `kt`, and land again. See [Work with commit hooks](/docs/guides/commit-hooks).
+
+## The remote has commits your branch does not
+
+Someone else pushed, or you did from another computer. Answer `n`, run `git fetch`, and bring those commits into your branch before you publish.
+
+## Your changes did not come back cleanly after `--allow-dirty`
+
+This can happen when a hook changed the same lines you had not saved. Kite says which files are affected, and your work is also kept in a named Git stash. Run `git stash list` to find it.
+
+## Kite says to run `git fetch --unshallow`
+
+Your clone does not have the commit your saves start from. Fetch the rest of the history and try again.
+
+## Kite refuses during a rebase or merge
+
+Finish or abort the Git operation first. Kite does not touch history while Git is in the middle of changing it.
+
+---
+
+Still stuck? [Open an issue](https://github.com/binbandit/kite/issues) with the command you ran and what it printed.
