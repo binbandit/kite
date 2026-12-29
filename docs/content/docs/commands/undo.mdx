@@ -1,0 +1,42 @@
+---
+title: kt undo
+description: Take back the last thing Kite did.
+---
+
+```bash
+kt undo
+```
+
+If your latest commit is a save, Kite undoes the save. Otherwise it undoes the last land. Run it again to keep walking back.
+
+## Undo a save
+
+The commit goes away and its changes return to your working tree. Your files are not touched, so anything you edited after the save survives, and you do not need a clean tree.
+
+<Terminal>{`
+$ kt undo
+✓ Undid [kite] save 19:43:14 - your changes are back in the working tree
+`}</Terminal>
+
+The changes come back unstaged.
+
+## Undo a land
+
+Your saves come back exactly as they were before `kt land`.
+
+<Terminal>{`
+$ kt undo
+✓ Restored pre-land saves
+✓ Restored the saves on \`origin/stripe-webhooks\`
+`}</Terminal>
+
+- Your working tree has to be clean.
+- You have to be on the branch where you landed. Kite tells you which one if you are not.
+- If you have committed since, Kite asks first, because those commits would go too.
+- If you had published the land, Kite restores the saves on `origin` as well, but only if nobody has pushed since.
+
+Kite remembers one land at a time, so you can undo the last one but not the one before it.
+
+## Recover an interrupted land
+
+If your computer went to sleep, lost power or you pressed Ctrl-C while Kite was landing, `kt undo` finishes the clean-up. See [Troubleshooting](/docs/guides/troubleshooting).

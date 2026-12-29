@@ -1,0 +1,32 @@
+---
+title: Contribute from a fork
+description: Push to your fork, open pull requests in the original. Kite works it out from your remotes.
+---
+
+If `origin` is your fork and `upstream` is the original repository, there is nothing to set up. This is the layout `gh repo fork` and `gh repo clone` create.
+
+- `kt go` starts new branches from the original's default branch, not from your fork's copy of it.
+- `kt publish` pushes to your fork.
+- `kt pr` opens the pull request in the original.
+
+## If Kite asks where pull requests belong
+
+When `origin` is a fork and Kite cannot tell which repository you mean, `kt pr` stops before it pushes. To send pull requests to the original, add it as `upstream`:
+
+```bash
+git remote add upstream https://github.com/original/project.git
+```
+
+If you maintain the fork as its own project, say so instead:
+
+```bash
+gh repo set-default origin
+```
+
+## How Kite chooses
+
+It uses the first of these that exists:
+
+1. The repository you chose with `gh repo set-default`
+2. A remote named `upstream`
+3. `origin`

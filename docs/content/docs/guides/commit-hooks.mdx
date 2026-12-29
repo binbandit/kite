@@ -1,0 +1,47 @@
+---
+title: Work with commit hooks
+description: Saves skip your hooks. Landed commits run them. Here is what happens when one objects.
+---
+
+`kt` never runs commit hooks, which keeps saving instant. `kt land` writes ordinary Git commits, so your formatter, linter and tests all run then.
+
+## A hook changes files
+
+If a formatter fixes and stages files in the commit being made, Kite includes the fixes and tells you. You do not need to save and land again.
+
+## A hook refuses the commit
+
+Kite undoes the whole land. You are back on your branch with every save intact and nothing staged.
+
+<Terminal>{`
+✗ Git hook blocked the commit for \`feat(webhooks): verify and store Stripe events\`.
+
+  eslint: src/webhooks/verify.ts 12:7 unused variable
+
+The rewrite was undone. You are back on \`stripe-webhooks\` with every save intact.
+Fix the problem above, then run \`kt land\` again.
+`}</Terminal>
+
+Fix the problem, run `kt` to save the fix, and land again. Anything the hook changed is still in your files.
+
+## Skip hooks
+
+```bash
+kt land --no-verify
+```
+
+If you also pass `--push`, the pre-push hook still runs.
+
+## With fine and per-save
+
+These build commits in a temporary checkout, so your working tree is left alone. That has three effects:
+
+- Hooks cannot find untracked files such as installed dependencies.
+- A hook can reject an early save that a later one fixed.
+- If a commit fails, edits the hook made are thrown away with the checkout.
+
+Use `--no-verify`, or land with the default granularity, if your hooks cannot work that way.
+
+## What Kite refuses
+
+A hook may only stage files that belong to the commit being made. If it stages others, or leaves changes staged after the commit, Kite stops and restores your saves.

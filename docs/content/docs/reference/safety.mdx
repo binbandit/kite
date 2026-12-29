@@ -1,0 +1,33 @@
+---
+title: What Kite promises
+description: Kite rewrites history and force-pushes. This is what keeps your work safe while it does.
+---
+
+## Your saves
+
+- **Only Kite's commits are rewritten.** A land takes the `[kite] save` commits on top of your branch and stops at the first ordinary commit.
+- **You see the plan first.** Nothing changes until you accept it, unless you passed `--yes` or ran `kt ship`.
+- **The files end up as you saved them.** After landing, Kite checks the result against your last save. The only differences allowed are changes your own commit hooks made.
+- **No file is dropped.** If the AI leaves one out of the plan, it lands in a commit of its own.
+
+## Your way back
+
+- **Every land leaves a marker.** Before moving your branch, Kite records where it was in `refs/kite/pre_land`. `kt undo` uses that to restore it.
+- **A failed land is undone for you.** You return to your branch with your saves intact, nothing staged and no temporary branch left over.
+- **An interrupted land blocks other commands** until `kt undo` has recovered it, so nothing can be built on a half-finished rewrite.
+
+## Other people's work
+
+- **Nothing is pushed until you ask.** Only `kt publish`, `kt pr`, `kt ship` and `kt land --push` push new work. `kt undo` updates the remote only to reverse a land you had published.
+- **Forced pushes are exact.** Kite names the commit it means to replace. If the remote has moved, the push fails.
+- **Strangers' commits are never discarded quietly.** If the remote has anything beyond the saves you just landed, Kite lists it and asks, even with `kt ship`.
+
+## Your working tree
+
+- **Unsaved changes stop a land.** With `--allow-dirty`, Kite stashes them, puts them back afterwards, and keeps the stash as a backup.
+- **Files are never deleted to make room.** If something is in the way, Kite stops and tells you.
+- **One command at a time.** Two Kite commands cannot change the same worktree at once, and commands in other worktrees cannot move this one.
+
+## Under the hood
+
+Kite runs the `git` on your `PATH`. Saves and landed commits are ordinary Git commits, so everything it does can be inspected with `git log` and `git reflog`, and your repository keeps working if you stop using it.

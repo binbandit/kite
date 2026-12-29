@@ -1,0 +1,44 @@
+---
+title: kt land
+description: Turn your saves into a few commits that someone else can review.
+---
+
+```bash
+kt land
+```
+
+Kite reads what your saves changed, proposes commits, and rewrites history only after you accept the plan. It works on your machine and pushes nothing.
+
+<LandDiagram />
+
+## How commits are chosen
+
+- **Whole files.** Every changed file lands in exactly one commit, so your hooks and linters never see half a change.
+- **As few as make sense.** A feature stays with its tests, its documentation and its dependency changes.
+- **In your style.** Kite reads recent commit messages in the repository and follows them. If there is no clear pattern, it uses Conventional Commits.
+- **Nothing left behind.** If the AI misses a file, it still lands, in a commit named `chore: unclassified updates`.
+
+## Which saves are included
+
+All the `[kite] save` commits in a row at the top of your branch. An ordinary commit ends the run, and Kite never rewrites past it.
+
+Your working tree has to be clean. Run `kt` to save what is left, or use `--allow-dirty`.
+
+## Options
+
+| Option | What it does |
+| --- | --- |
+| `-y`, `--yes` | Accept the plan without asking. |
+| `-p`, `--push` | Publish straight after landing. |
+| `-g`, `--granularity` | How finely to split the saves: `coarse`, `fine` or `per-save`. See [Land a long run](/docs/guides/long-runs). |
+| `-t`, `--tag` | Add a reference such as `PROJ-123` to every commit title. |
+| `--allow-dirty` | Set unsaved changes aside while landing, then restore them. |
+| `--no-verify` | Skip commit hooks. With `--push`, the pre-push hook still runs. |
+
+## If something goes wrong
+
+A land either finishes or is undone. If a hook rejects a commit, you are back where you started with every save intact. See [Work with commit hooks](/docs/guides/commit-hooks).
+
+If the AI cannot be reached, Kite says why and asks you for one commit message. Leave it blank and nothing changes. With `--yes`, Kite stops instead of asking.
+
+If Kite itself is stopped part of the way through, run `kt undo`. See [Troubleshooting](/docs/guides/troubleshooting).

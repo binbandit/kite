@@ -1,0 +1,42 @@
+---
+title: Install
+description: One command with Rust, or a ready-made build without it.
+---
+
+## With Rust
+
+```bash
+cargo install --locked --git https://github.com/binbandit/kite
+```
+
+This builds the `kt` command and puts it in Cargo's bin folder, normally `~/.cargo/bin`. Run the same command again to update.
+
+## Without Rust
+
+Every release has builds for macOS (Apple silicon and Intel), Linux (x86-64) and Windows (x86-64). Download the one for your machine from the [latest release](https://github.com/binbandit/kite/releases/latest), unpack it, and move `kt` to a folder on your `PATH`.
+
+Each archive has a `.sha256` file beside it if you want to check the download.
+
+## Check it
+
+```bash
+kt --version
+```
+
+## What Kite needs
+
+| | |
+| --- | --- |
+| Git | Version 2.27 or newer, on your `PATH`. |
+| An AI key | Used to plan commits and draft pull requests. Without one, `kt land` asks you for a single message instead. |
+| GitHub CLI | Only for `kt pr` and `kt ship`. [Install `gh`](https://cli.github.com) and run `gh auth login`. |
+
+## Add your key
+
+Kite uses the OpenAI Responses API. If `OPENAI_API_KEY` is already set in your shell, you are done.
+
+```bash
+export OPENAI_API_KEY="sk-..."
+```
+
+To use another endpoint, model or gateway, see [Configuration](/docs/reference/configuration).

@@ -1,0 +1,45 @@
+---
+title: Work with agents
+description: Teach your coding agent to use Kite, and let it see pull requests through review.
+---
+
+Coding agents make a lot of small changes, and undoing one is easier if each step was saved. Kite works well for that: the agent runs `kt` as it goes, and you land the result.
+
+## Install the skill
+
+The Kite repository includes a skill that teaches an agent when to save, when to land, and what not to do without asking.
+
+```bash
+npx skills add https://github.com/binbandit/kite --skill use-kite
+```
+
+Add `-g` to install it for all your projects, or `-a codex` to install it only for Codex.
+
+## Keep a list
+
+An untracked `LIST.md` at the root of your repository is never saved, landed or removed by undo. Use it to keep feedback and ideas for an agent without them ending up in a commit.
+
+## Several agents at once
+
+Give each agent its own Git worktree. Kite allows one command at a time in a worktree, and an undo in one can never move the work in another.
+
+If they all saved to the same branch, land it with [`--granularity fine`](/docs/guides/long-runs) so the history follows the work.
+
+## Babysit a pull request
+
+`kt ship --babysit` opens an agent in your terminal after the pull request is open, and asks it to deal with checks and reviews. Install the skill it uses first:
+
+```bash
+npx skills add binbandit/bin-stack --skill babysit-pr
+```
+
+Then choose an agent:
+
+```bash
+kt ship --babysit --claude
+kt ship --babysit --codex
+```
+
+To avoid choosing each time, set `KITE_AGENT` to `claude` or `codex` in your shell.
+
+You can talk to the agent as usual. Kite checks the pull request every 30 seconds, and closes the agent once it is merged or closed. Quit the agent yourself to stop early.

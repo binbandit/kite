@@ -1,0 +1,15 @@
+{
+  "title": "Kite",
+  "pages": [
+    "---Get started---",
+    "index",
+    "install",
+    "first-flight",
+    "---Commands---",
+    "...commands",
+    "---Guides---",
+    "...guides",
+    "---Reference---",
+    "...reference"
+  ]
+}

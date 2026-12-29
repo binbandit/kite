@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "printWidth": 110,
+  "singleQuote": true,
+  "sortImports": { "newlinesBetween": false },
+  // In MDX, oxfmt strips the indentation inside terminal transcripts.
+  "ignorePatterns": ["*.mdx", "src/routeTree.gen.ts", "ai-output-evaluation.md"]
+}

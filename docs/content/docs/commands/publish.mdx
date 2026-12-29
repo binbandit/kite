@@ -1,0 +1,33 @@
+---
+title: kt publish
+description: Push your branch, and force only when it is needed and safe.
+---
+
+```bash
+kt publish
+```
+
+Pushes the current branch to the branch of the same name on `origin`. `kt push` does the same thing.
+
+## When it forces
+
+After a land, the remote may still hold your old saves, so an ordinary push would be refused. Kite looks at what is there:
+
+| The remote has | Kite |
+| --- | --- |
+| Nothing new | Pushes normally. |
+| Only the saves you just landed | Replaces them without asking. |
+| Anything else | Lists those commits and asks first. |
+
+<Terminal>{`
+$ kt publish
+! \`origin/stripe-webhooks\` has 1 commit that your branch does not:
+     - fix: handle duplicate event ids
+· Publishing will discard them from the remote. Continue? [y/N]:
+`}</Terminal>
+
+When Kite does force, it names the exact commit it expects to replace. If someone pushes in the meantime, the push fails and their work is safe.
+
+<Note>Do not run `git pull --rebase` between landing and publishing. It would bring back the saves you just rewrote.</Note>
+
+If the repository has no remote, Kite leaves your history local and exits without an error.

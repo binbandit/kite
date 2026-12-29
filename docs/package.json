@@ -1,0 +1,45 @@
+{
+  "name": "kite-docs",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "start": "vite preview",
+    "preview": "vite preview",
+    "types:check": "tsc --noEmit",
+    "lint": "oxlint --deny-warnings && oxfmt --check",
+    "format": "oxfmt"
+  },
+  "dependencies": {
+    "@fontsource-variable/commit-mono": "^6.0.0",
+    "@fontsource-variable/special-gothic": "^6.0.0",
+    "@fontsource/special-gothic-expanded-one": "^6.0.0",
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.170.0",
+    "fumadocs-core": "17.0.7",
+    "fumadocs-mdx": "16.1.7",
+    "fumadocs-ui": "17.0.7",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "takumi-js": "^2.22.1",
+    "three": "0.188.0",
+    "zustand": "^5.1.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/mdx": "^2.0.14",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "0.188.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "oxfmt": "^0.85.0",
+    "oxlint": "^1.100.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
+  },
+  "packageManager": "bun@1.5.0"
+}
