@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "kite"
-version = "2026.11.5"
+version = "2026.12.30"
 dependencies = [
  "anyhow",
  "clap",
